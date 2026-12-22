@@ -241,7 +241,9 @@ func startSession(sessionID string, onlyIfStopped bool) (*ClientSession, error) 
 
 	clientLog := waLog.Stdout("Client", "WARN", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
-	client.InitialAutoReconnect = true // keep trying if the network is down at startup
+	// Keep trying if the network is down at startup. whatsmeow does not retry unpaired
+	// devices but would still hide the error, so those must fail visibly instead.
+	client.InitialAutoReconnect = client.Store.ID != nil
 
 	ctx, cancel := context.WithCancel(context.Background())
 

@@ -39,6 +39,11 @@ func InitDB(cfg *config.Config) {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
 
+	// PostgreSQL allows 100 connections by default and may be shared with other apps.
+	DB.SetMaxOpenConns(20)
+	DB.SetMaxIdleConns(5)
+	DB.SetConnMaxIdleTime(5 * time.Minute)
+
 	if err = DB.Ping(); err != nil {
 		log.Fatalf("Failed to ping database: %v", err)
 	}
