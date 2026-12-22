@@ -1,13 +1,11 @@
 package whatsapp
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
-	"math"
-	"net/http"
 	"sync"
 	"time"
 
@@ -17,6 +15,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 
 	"golang-whatsapp-bot/internal/database"
 )
@@ -32,9 +31,6 @@ var (
 		sessions:   make(map[string]*ClientSession),
 		mediaCache: make(map[string]CachedMediaMessage),
 	}
-	webhookHTTPClient = &http.Client{
-		Timeout: 15 * time.Second,
-	}
 )
 
 func init() {
@@ -48,6 +44,26 @@ func init() {
 	}()
 }
 
+// SetDeviceName sets the name shown in WhatsApp's "Linked devices" list.
+// It only applies to devices paired after the change.
+func SetDeviceName(name string) {
+	if name != "" {
+		store.DeviceProps.Os = proto.String(name)
+	}
+}
+
+// StartLogPruner deletes webhook/message logs older than 7 days every 6 hours.
+func StartLogPruner() {
+	go func() {
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			database.PruneOldLogs()
+			<-ticker.C
+		}
+	}()
+}
+
 type ClientSession struct {
 	mu        sync.RWMutex
 	SessionID string
@@ -55,6 +71,11 @@ type ClientSession struct {
 	QRChan    <-chan whatsmeow.QRChannelItem
 	latestQR  string
 	cancel    context.CancelFunc
+
+	// Connection reporting, see connection.go.
+	reported  ConnectionEvent
+	downTimer *time.Timer
+	closed    bool
 }
 
 func (cs *ClientSession) SetLatestQR(qr string) {
@@ -151,6 +172,7 @@ func (sm *SessionManager) RemoveSession(sessionID string) {
 	sm.Unlock()
 
 	if exists && session != nil {
+		session.close()
 		if session.cancel != nil {
 			session.cancel()
 		}
@@ -164,6 +186,7 @@ func (sm *SessionManager) DisconnectAll() {
 	sm.Lock()
 	defer sm.Unlock()
 	for _, s := range sm.sessions {
+		s.close()
 		if s.cancel != nil {
 			s.cancel()
 		}
@@ -173,16 +196,43 @@ func (sm *SessionManager) DisconnectAll() {
 	}
 }
 
+// startLocks holds one mutex per session ID so that a restart request and a background
+// retry cannot create two clients for the same device.
+var startLocks sync.Map
+
+// InitSession starts a session, replacing the running client if there is one.
 func InitSession(sessionID string) (*ClientSession, error) {
+	return startSession(sessionID, false)
+}
+
+// startSession returns nil without an error when onlyIfStopped is set and the session runs.
+func startSession(sessionID string, onlyIfStopped bool) (*ClientSession, error) {
+	lock, _ := startLocks.LoadOrStore(sessionID, &sync.Mutex{})
+	lock.(*sync.Mutex).Lock()
+	defer lock.(*sync.Mutex).Unlock()
+
+	if onlyIfStopped {
+		if _, running := Manager.GetSession(sessionID); running {
+			return nil, nil
+		}
+	}
+
 	// Clean up any previous active client for this sessionID first
 	Manager.RemoveSession(sessionID)
 
 	_, _, _, jidStr, err := database.GetSessionData(sessionID)
 
 	var deviceStore *store.Device
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("failed to read session: %w", err)
+	}
 	if err == nil && jidStr != "" {
 		if jid, parseErr := types.ParseJID(jidStr); parseErr == nil {
-			deviceStore, _ = database.WhatsmeowStore.GetDevice(context.Background(), jid)
+			// Do not fall through on an error: a paired session would ask for a new QR.
+			deviceStore, err = database.WhatsmeowStore.GetDevice(context.Background(), jid)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load device: %w", err)
+			}
 		}
 	}
 	if deviceStore == nil {
@@ -191,6 +241,7 @@ func InitSession(sessionID string) (*ClientSession, error) {
 
 	clientLog := waLog.Stdout("Client", "WARN", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
+	client.InitialAutoReconnect = true // keep trying if the network is down at startup
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -204,17 +255,23 @@ func InitSession(sessionID string) (*ClientSession, error) {
 		qrChan = qr
 	}
 
+	// Registered before connecting because events can arrive during Connect. The status
+	// becomes CONNECTED only when WhatsApp confirms it.
+	cs := Manager.AddSession(sessionID, client, qrChan, cancel)
+	if client.Store.ID != nil {
+		_ = database.UpdateSessionStatus(sessionID, "DISCONNECTED")
+	} else {
+		_ = database.UpdateSessionStatus(sessionID, "STARTING")
+	}
 	client.AddEventHandler(func(evt interface{}) {
-		handleEvent(sessionID, client, evt)
+		handleEvent(cs, evt)
 	})
 
 	err = client.Connect()
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("failed to connect client: %v", err)
+		Manager.RemoveSession(sessionID)
+		return nil, fmt.Errorf("failed to connect client: %w", err)
 	}
-
-	cs := Manager.AddSession(sessionID, client, qrChan, cancel)
 
 	// Start QR listener routine if needed
 	if qrChan != nil {
@@ -236,13 +293,6 @@ func InitSession(sessionID string) (*ClientSession, error) {
 				}
 			}
 		}()
-	}
-
-	if client.Store.ID != nil {
-		_ = database.UpdateSessionJID(sessionID, client.Store.ID.String(), client.Store.ID.User)
-		_ = database.UpdateSessionStatus(sessionID, "CONNECTED")
-	} else {
-		_ = database.UpdateSessionStatus(sessionID, "STARTING")
 	}
 
 	return cs, nil
@@ -272,7 +322,10 @@ func RestoreSessions() {
 
 		_, err = InitSession(id)
 		if err != nil {
-			log.Printf("Failed to restore session %s: %v", id, err)
+			log.Printf("Failed to restore session %s, retrying in background: %v", id, err)
+			_ = database.UpdateSessionStatus(id, "DISCONNECTED")
+			emitConnection(id, ConnectionEvent{Status: "DISCONNECTED", Reason: "connect_failure", WillReconnect: true, Timestamp: time.Now()})
+			go retryRestore(id)
 		} else {
 			log.Printf("Session %s restored", id)
 		}
@@ -280,69 +333,62 @@ func RestoreSessions() {
 	}
 }
 
-func dispatchWebhook(sessionID, eventType string, payload interface{}) {
-	_, webhookURL, _, _, err := database.GetSessionData(sessionID)
-	if err != nil || webhookURL == "" {
-		return
-	}
+func handleEvent(cs *ClientSession, evt interface{}) {
+	sessionID, client := cs.SessionID, cs.Client
 
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-
-	go sendWebhookWithRetry(sessionID, webhookURL, eventType, bodyBytes, 0)
-}
-
-func sendWebhookWithRetry(sessionID, webhookURL, eventType string, bodyBytes []byte, retryCount int) {
-	req, err := http.NewRequest("POST", webhookURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Session-Id", sessionID)
-	req.Header.Set("X-Event-Type", eventType)
-
-	resp, err := webhookHTTPClient.Do(req)
-	if err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return
-		}
-	}
-
-	if retryCount < 3 && eventType != "presence.update" {
-		delay := time.Duration(math.Pow(3, float64(retryCount))) * 5 * time.Second
-		time.AfterFunc(delay, func() {
-			sendWebhookWithRetry(sessionID, webhookURL, eventType, bodyBytes, retryCount+1)
-		})
-	}
-}
-
-func handleEvent(sessionID string, client *whatsmeow.Client, evt interface{}) {
 	switch v := evt.(type) {
 	case *events.PairSuccess:
-		if session, ok := Manager.GetSession(sessionID); ok {
-			session.SetLatestQR("")
-		}
+		cs.SetLatestQR("")
 		_ = database.UpdateSessionJID(sessionID, v.ID.String(), v.ID.User)
 		_ = database.UpdateSessionStatus(sessionID, "CONNECTED")
 
-	case *events.Connected, *events.PushNameSetting:
-		if session, ok := Manager.GetSession(sessionID); ok {
-			session.SetLatestQR("")
+	case *events.Connected:
+		if cs.isClosed() {
+			return
 		}
+		cs.SetLatestQR("")
 		if client.Store.ID != nil {
 			_ = database.UpdateSessionJID(sessionID, client.Store.ID.String(), client.Store.ID.User)
 		}
 		_ = database.UpdateSessionStatus(sessionID, "CONNECTED")
+		cs.notifyConnected()
 
 	case *events.LoggedOut:
+		if cs.isClosed() {
+			return
+		}
 		_ = database.UpdateSessionStatus(sessionID, "LOGGED_OUT")
+		cs.notifyDown("LOGGED_OUT", "logged_out", false)
 		Manager.RemoveSession(sessionID)
 
 	case *events.Disconnected:
+		// Also sent for unpaired clients waiting for a QR scan, which are not worth reporting.
+		if cs.isClosed() {
+			return
+		}
 		_ = database.UpdateSessionStatus(sessionID, "DISCONNECTED")
+		if client.Store.ID != nil {
+			cs.connectionLost()
+		}
+
+	// whatsmeow does not reconnect by itself after any of the following.
+	case *events.TemporaryBan:
+		// Trying again before the ban ends could prolong it.
+		cs.connectionFailed("temporary_ban", max(v.Expire+time.Minute, reconnectDelay))
+		log.Printf("Session %s is temporarily banned: %s", sessionID, v)
+
+	case *events.ConnectFailure:
+		cs.connectionFailed("connect_failure", reconnectDelay)
+		log.Printf("Session %s was refused by WhatsApp: %s", sessionID, v.Reason)
+
+	case *events.StreamReplaced:
+		// Another server uses the same device; reconnecting would make both fight over it.
+		cs.connectionFailed("stream_replaced", 0)
+		log.Printf("Session %s was taken over by another connection", sessionID)
+
+	case *events.ClientOutdated:
+		cs.connectionFailed("client_outdated", 0)
+		log.Printf("Session %s was refused: whatsmeow is outdated and must be updated", sessionID)
 
 	case *events.Message:
 		if v.Message != nil {
@@ -366,6 +412,16 @@ func handleEvent(sessionID string, client *whatsmeow.Client, evt interface{}) {
 		dispatchWebhook(sessionID, "messages.upsert", v)
 
 	case *events.Receipt:
+		switch v.Type {
+		case types.ReceiptTypeDelivered:
+			for _, id := range v.MessageIDs {
+				database.UpdateMessageStatus(sessionID, id, "DELIVERED")
+			}
+		case types.ReceiptTypeRead, types.ReceiptTypeReadSelf:
+			for _, id := range v.MessageIDs {
+				database.UpdateMessageStatus(sessionID, id, "READ")
+			}
+		}
 		dispatchWebhook(sessionID, "message-receipt.update", v)
 
 	case *events.ChatPresence:

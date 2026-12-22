@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"go.mau.fi/whatsmeow"
 	"github.com/gofiber/fiber/v2"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 
 	"golang-whatsapp-bot/internal/whatsapp"

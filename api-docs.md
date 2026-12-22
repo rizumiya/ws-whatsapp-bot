@@ -111,6 +111,7 @@ Selain fungsi dasar di atas, API ini mendukung fitur interaktif layaknya Anda me
 1. **Memberi Reaksi (Emoji)**
    `POST /api/v1/sessions/:sessionId/messages/react`
    Body: `{ "to": "...", "messageId": "ID_PESAN", "emoji": "❤️" }`
+   Untuk pesan orang lain di grup, tambahkan `"sender"` berisi `Info.Sender` dari webhook (versi Go). Saat membalas dengan `quotedMessageId`, field-nya `"quotedSender"`.
 
 2. **Menarik Pesan (Unsend / Revoke)**
    `POST /api/v1/sessions/:sessionId/messages/revoke`
@@ -123,6 +124,20 @@ Selain fungsi dasar di atas, API ini mendukung fitur interaktif layaknya Anda me
 4. **Status Typing (Sedang Mengetik...)**
    `POST /api/v1/sessions/:sessionId/chats/presence`
    Body: `{ "to": "...", "presence": "composing" }`
+
+5. **Mengubah Webhook** (pakai Master API Key)
+   `PATCH /api/v1/sessions/:sessionId/webhook`
+   Body: `{ "webhookUrl": "https://domain-anda.com/webhook" }`, atau `{ "webhookUrl": null }` untuk mematikan.
+
+6. **Membuat Ulang Kunci API Sesi** (pakai Master API Key)
+   `POST /api/v1/sessions/:sessionId/regenerate-key`
+   Kunci lama langsung tidak berlaku. Kunci baru hanya ditampilkan sekali.
+
+### Webhook di versi Go
+- Event yang gagal dikirim disimpan di database dan dicoba lagi sampai 24 jam, juga setelah server di-restart. Pakai header `X-Event-Id` untuk mengabaikan kiriman ganda.
+- Event `connection.update` dikirim saat nomor terputus, diblokir sementara, dikeluarkan, atau tersambung lagi. Contoh: `{ "status": "DISCONNECTED", "reason": "connection_lost", "willReconnect": true, "timestamp": "..." }`.
+
+> Nomor 5 dan 6 hanya ada di versi Go. Bentuk payload webhook, contoh respons, dan daftar error lengkap ada di `golang/openapi.yaml`.
 
 > [!TIP]
 > File spesifikasi OpenAPI utuh (`openapi.yaml`) sudah saya buatkan di dalam direktori project Anda. Anda bisa mengunggah file tersebut ke **Postman** atau **Swagger Editor** (editor.swagger.io) untuk melihat seluruh API secara visual dan interaktif!

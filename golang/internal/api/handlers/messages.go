@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -18,6 +19,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 
+	"golang-whatsapp-bot/internal/database"
 	"golang-whatsapp-bot/internal/whatsapp"
 )
 
@@ -25,6 +27,48 @@ const maxRemoteMediaBytes = 20 * 1024 * 1024 // 20 MB
 
 var mediaHTTPClient = &http.Client{
 	Timeout: 15 * time.Second,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 10 * time.Second,
+			// Control runs after DNS resolution, right before connecting, so redirects
+			// and DNS rebinding cannot reach private addresses.
+			Control: func(network, address string, _ syscall.RawConn) error {
+				host, _, err := net.SplitHostPort(address)
+				if err != nil {
+					return err
+				}
+				if isPrivateIP(net.ParseIP(host)) {
+					return errors.New("connection to private or reserved address blocked")
+				}
+				return nil
+			},
+		}).DialContext,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+			return errors.New("redirect to unsupported scheme blocked")
+		}
+		return nil
+	},
+}
+
+// sendAndLog sends a message and records it in message_logs.
+func sendAndLog(session *whatsapp.ClientSession, sessionID string, to types.JID, msg *waProto.Message) (whatsmeow.SendResponse, error) {
+	resp, err := session.Client.SendMessage(context.Background(), to, msg)
+	if err == nil && resp.ID != "" {
+		database.LogMessage(sessionID, resp.ID, to.String(), true, "SENT")
+	}
+	return resp, err
+}
+
+// simulateTyping mimics human typing; failures are ignored.
+func simulateTyping(client *whatsmeow.Client, to types.JID) {
+	_ = client.SendChatPresence(context.Background(), to, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+	time.Sleep(700 * time.Millisecond)
+	_ = client.SendChatPresence(context.Background(), to, types.ChatPresencePaused, types.ChatPresenceMediaText)
 }
 
 func isPrivateIP(ip net.IP) bool {
@@ -87,21 +131,49 @@ func parseJID(arg string) (types.JID, bool) {
 	return recipient, true
 }
 
-func getContextInfo(quotedMessageId string, remoteJID types.JID) *waProto.ContextInfo {
+// messageAuthor finds the author of messageID. field is the request field that
+// carried sender, used in error messages.
+func messageAuthor(session *whatsapp.ClientSession, sessionID, messageID, sender, field string, chat types.JID) (types.JID, error) {
+	var senderJID types.JID
+	if sender != "" {
+		parsed, ok := parseJID(sender)
+		if !ok {
+			return types.EmptyJID, fmt.Errorf("Invalid %s JID", field)
+		}
+		senderJID = parsed
+	}
+	var own types.JID
+	if session.Client.Store.ID != nil {
+		own = *session.Client.Store.ID
+	}
+	sentByUs := sender == "" && database.IsOwnMessage(sessionID, messageID)
+	author, ok := whatsapp.ResolveMessageAuthor(chat, senderJID, own, sentByUs)
+	if !ok {
+		return types.EmptyJID, fmt.Errorf("%s is required for group messages not sent through this API", field)
+	}
+	return author, nil
+}
+
+func getContextInfo(session *whatsapp.ClientSession, sessionID, quotedMessageId, quotedSender string, chat types.JID) (*waProto.ContextInfo, error) {
 	if quotedMessageId == "" {
-		return nil
+		return nil, nil
+	}
+	author, err := messageAuthor(session, sessionID, quotedMessageId, quotedSender, "quotedSender", chat)
+	if err != nil {
+		return nil, err
 	}
 	return &waProto.ContextInfo{
 		StanzaID:      proto.String(quotedMessageId),
-		Participant:   proto.String(remoteJID.ToNonAD().String()),
+		Participant:   proto.String(author.String()),
 		QuotedMessage: &waProto.Message{Conversation: proto.String("")},
-	}
+	}, nil
 }
 
 type TextMsgReq struct {
 	To              string `json:"to"`
 	Text            string `json:"text"`
 	QuotedMessageId string `json:"quotedMessageId"`
+	QuotedSender    string `json:"quotedSender"` // author of the quoted message
 }
 
 func SendText(c *fiber.Ctx) error {
@@ -121,14 +193,20 @@ func SendText(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid JID"}})
 	}
 
+	ctxInfo, err := getContextInfo(session, sessionID, req.QuotedMessageId, req.QuotedSender, jid)
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": err.Error()}})
+	}
+
 	msg := &waProto.Message{
 		ExtendedTextMessage: &waProto.ExtendedTextMessage{
 			Text:        proto.String(req.Text),
-			ContextInfo: getContextInfo(req.QuotedMessageId, jid),
+			ContextInfo: ctxInfo,
 		},
 	}
 
-	resp, err := session.Client.SendMessage(context.Background(), jid, msg)
+	simulateTyping(session.Client, jid)
+	resp, err := sendAndLog(session, sessionID, jid, msg)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send text: %v", err)}})
 	}
@@ -151,6 +229,7 @@ type MediaMsgReq struct {
 	Mimetype        string `json:"mimetype"`
 	Ptt             bool   `json:"ptt"`
 	QuotedMessageId string `json:"quotedMessageId"`
+	QuotedSender    string `json:"quotedSender"` // author of the quoted message
 }
 
 func SendMedia(c *fiber.Ctx) error {
@@ -170,8 +249,12 @@ func SendMedia(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid JID"}})
 	}
 
+	ctxInfo, err := getContextInfo(session, sessionID, req.QuotedMessageId, req.QuotedSender, jid)
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": err.Error()}})
+	}
+
 	var mediaData []byte
-	var err error
 	if req.Base64 != "" {
 		b64 := req.Base64
 		// strip data:image/png;base64, prefix if present
@@ -240,7 +323,6 @@ func SendMedia(c *fiber.Ctx) error {
 	}
 
 	msg := &waProto.Message{}
-	ctxInfo := getContextInfo(req.QuotedMessageId, jid)
 
 	switch req.Type {
 	case "image":
@@ -305,7 +387,7 @@ func SendMedia(c *fiber.Ctx) error {
 		}
 	}
 
-	resp, err := session.Client.SendMessage(context.Background(), jid, msg)
+	resp, err := sendAndLog(session, sessionID, jid, msg)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send media: %v", err)}})
 	}
@@ -352,7 +434,7 @@ func SendLocation(c *fiber.Ctx) error {
 		},
 	}
 
-	resp, err := session.Client.SendMessage(context.Background(), jid, msg)
+	resp, err := sendAndLog(session, sessionID, jid, msg)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send location: %v", err)}})
 	}
@@ -369,6 +451,7 @@ type ReactMsgReq struct {
 	To        string `json:"to"`
 	MessageId string `json:"messageId"`
 	Emoji     string `json:"emoji"`
+	Sender    string `json:"sender"` // author of the message being reacted to
 }
 
 func SendReaction(c *fiber.Ctx) error {
@@ -388,7 +471,12 @@ func SendReaction(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid JID"}})
 	}
 
-	_, err := session.Client.SendMessage(context.Background(), jid, session.Client.BuildReaction(jid, types.EmptyJID, req.MessageId, req.Emoji))
+	author, err := messageAuthor(session, sessionID, req.MessageId, req.Sender, "sender", jid)
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": err.Error()}})
+	}
+
+	_, err = session.Client.SendMessage(context.Background(), jid, session.Client.BuildReaction(jid, author, req.MessageId, req.Emoji))
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to react: %v", err)}})
 	}

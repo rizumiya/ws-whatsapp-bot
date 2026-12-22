@@ -3,11 +3,16 @@ package handlers
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"regexp"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
+	qrcode "github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"golang-whatsapp-bot/internal/api/middlewares"
@@ -61,6 +66,11 @@ func CreateSession(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "Invalid sessionId format"}})
 	}
 
+	req.WebhookURL = strings.TrimSpace(req.WebhookURL)
+	if req.WebhookURL != "" && !validWebhookURL(req.WebhookURL) {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "webhookUrl must be a valid http or https URL"}})
+	}
+
 	// Check if exists
 	_, _, _, _, err := database.GetSessionData(req.SessionID)
 	if err == nil {
@@ -85,6 +95,74 @@ func CreateSession(c *fiber.Ctx) error {
 			"apiKey":    plainAPIKey,
 			"status":    "STARTING",
 		},
+	})
+}
+
+// RegenerateAPIKey issues a new session API key (master key only). The old key stops
+// working immediately; the WhatsApp connection is untouched.
+func RegenerateAPIKey(c *fiber.Ctx) error {
+	sessionID := c.Params("sessionId")
+	plain := GenerateAPIKey()
+	if plain == "" {
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to generate API key"}})
+	}
+	ok, err := database.UpdateSessionAPIKey(sessionID, middlewares.HashAPIKey(plain))
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to update API key"}})
+	}
+	if !ok {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "NOT_FOUND", "message": "Session not found"}})
+	}
+	return c.JSON(fiber.Map{
+		"success": true,
+		"data":    fiber.Map{"sessionId": sessionID, "apiKey": plain},
+	})
+}
+
+func validWebhookURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
+
+type UpdateWebhookReq struct {
+	// Raw so that a missing field (error) differs from null (clear the webhook).
+	WebhookURL json.RawMessage `json:"webhookUrl"`
+}
+
+// UpdateWebhook changes the webhook URL of a session (master key only, because the
+// server itself sends requests to that URL). null or "" turns the webhook off.
+func UpdateWebhook(c *fiber.Ctx) error {
+	sessionID := c.Params("sessionId")
+
+	var req UpdateWebhookReq
+	if err := c.BodyParser(&req); err != nil || len(req.WebhookURL) == 0 {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
+	}
+
+	var webhookURL string // stays empty for null
+	if err := json.Unmarshal(req.WebhookURL, &webhookURL); err != nil {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
+	}
+	webhookURL = strings.TrimSpace(webhookURL)
+	if webhookURL != "" && !validWebhookURL(webhookURL) {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "webhookUrl must be a valid http or https URL"}})
+	}
+
+	ok, err := database.UpdateSessionWebhook(sessionID, webhookURL)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to update webhook"}})
+	}
+	if !ok {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "NOT_FOUND", "message": "Session not found"}})
+	}
+
+	var result interface{}
+	if webhookURL != "" {
+		result = webhookURL
+	}
+	return c.JSON(fiber.Map{
+		"success": true,
+		"data":    fiber.Map{"sessionId": sessionID, "webhookUrl": result},
 	})
 }
 
@@ -125,10 +203,16 @@ func GetQR(c *fiber.Ctx) error {
 
 	qr := session.GetLatestQR()
 	if qr != "" {
+		// qrImage: PNG data URL so clients (and the dashboard) need no QR library.
+		png, err := qrcode.Encode(qr, qrcode.Medium, 320)
+		if err != nil {
+			return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to render QR image"}})
+		}
 		return c.JSON(fiber.Map{
 			"success": true,
 			"data": fiber.Map{
-				"qr": qr,
+				"qr":      qr,
+				"qrImage": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png),
 			},
 		})
 	}

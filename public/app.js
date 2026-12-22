@@ -280,6 +280,7 @@
     } else if (v.key === 'stopped') {
       actions.append(h('button', { class: 'btn primary small', type: 'button', onclick: (e) => reconnect(s, e.currentTarget) }, 'Sambungkan ulang'));
     }
+    actions.append(h('button', { class: 'btn small', type: 'button', onclick: () => askNewKey(s) }, 'Kunci baru'));
     actions.append(h('button', {
       class: 'btn small danger-soft',
       type: 'button',
@@ -557,6 +558,55 @@
     } finally {
       btn.disabled = false;
     }
+  });
+
+  // ---------- Dialog: kunci API baru ----------
+  let keyFor = null;
+
+  function askNewKey(s) {
+    keyFor = s.id;
+    const who = s.phone_number ? formatPhone(s.phone_number) : 'Nomor yang belum tertaut';
+    $('key-text').replaceChildren(h('strong', { text: who }), ' (sesi ', h('code', { text: s.id }), ')');
+    $('key-warn').hidden = false;
+    $('key-result').hidden = true;
+    $('key-ok').hidden = false;
+    $('key-cancel').textContent = 'Batal';
+    $('dlg-key-title').textContent = 'Buat kunci API baru?';
+    showAlert($('key-error'), '');
+    $('dlg-key').showModal();
+  }
+
+  $('key-ok').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    if (!keyFor) return;
+    btn.disabled = true;
+    try {
+      const data = await api(`${sid(keyFor)}/regenerate-key`, { method: 'POST' });
+      $('key-value').textContent = data.apiKey;
+      $('key-result').hidden = false;
+      $('key-warn').hidden = true;
+      $('key-ok').hidden = true;
+      $('key-cancel').textContent = 'Tutup';
+      $('dlg-key-title').textContent = 'Kunci API baru';
+    } catch (err) {
+      showAlert($('key-error'), errorText(err, 'Gagal membuat kunci baru.'));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('key-copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('key-value').textContent);
+      toast('Kunci disalin.');
+    } catch {
+      toast('Gagal menyalin. Salin manual dari kotak kunci.');
+    }
+  });
+
+  $('dlg-key').addEventListener('close', () => {
+    $('key-value').textContent = '';
+    keyFor = null;
   });
 
   // ---------- Dialog: putuskan / hapus ----------

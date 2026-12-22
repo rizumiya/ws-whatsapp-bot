@@ -3,6 +3,7 @@ package config
 import (
 	"log"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -17,6 +18,7 @@ type Config struct {
 	DBPassword     string
 	DBName         string
 	MediaBodyLimit string
+	DeviceName     string
 }
 
 func LoadConfig() *Config {
@@ -40,6 +42,7 @@ func LoadConfig() *Config {
 		DBPassword:     getEnv("DB_PASSWORD", "rootpassword"),
 		DBName:         getEnv("DB_NAME", "whatsapp_bot"),
 		MediaBodyLimit: getEnv("MEDIA_BODY_LIMIT", "25mb"),
+		DeviceName:     strings.TrimSpace(getEnv("DEVICE_NAME", "rizumiya")),
 	}
 }
 
@@ -48,4 +51,23 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// ParseSize parses values such as "25mb", "512kb" or "1gb" into bytes.
+func ParseSize(v string, fallback int) int {
+	v = strings.ToLower(strings.TrimSpace(v))
+	mult := 1
+	switch {
+	case strings.HasSuffix(v, "gb"):
+		mult, v = 1<<30, strings.TrimSuffix(v, "gb")
+	case strings.HasSuffix(v, "mb"):
+		mult, v = 1<<20, strings.TrimSuffix(v, "mb")
+	case strings.HasSuffix(v, "kb"):
+		mult, v = 1<<10, strings.TrimSuffix(v, "kb")
+	}
+	n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return int(n * float64(mult))
 }

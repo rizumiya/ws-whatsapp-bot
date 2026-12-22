@@ -3,20 +3,31 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
-	"golang-whatsapp-bot/config"
 	_ "github.com/lib/pq"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"golang-whatsapp-bot/config"
 )
 
 var (
 	DB             *sql.DB
 	WhatsmeowStore *sqlstore.Container
+
+	webhookCache sync.Map // sessionID -> webhookCacheEntry
 )
+
+const webhookCacheTTL = 30 * time.Second
+
+type webhookCacheEntry struct {
+	url       string
+	expiresAt time.Time
+}
 
 func InitDB(cfg *config.Config) {
 	dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
@@ -52,6 +63,35 @@ func InitDB(cfg *config.Config) {
 		log.Fatalf("Failed to create api_sessions table: %v", err)
 	}
 
+	logTables := `
+	CREATE TABLE IF NOT EXISTS webhook_logs (
+		id BIGSERIAL PRIMARY KEY,
+		session_id VARCHAR(64) NOT NULL REFERENCES api_sessions(session_id) ON DELETE CASCADE,
+		event_type VARCHAR(50) NOT NULL,
+		payload JSONB NOT NULL,
+		response_status INT NULL,
+		retry_count INT DEFAULT 0,
+		status VARCHAR(20) DEFAULT 'PENDING',
+		created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE INDEX IF NOT EXISTS idx_webhook_logs_session_id ON webhook_logs(session_id);
+	CREATE INDEX IF NOT EXISTS idx_webhook_logs_created_at ON webhook_logs(created_at);
+	CREATE TABLE IF NOT EXISTS message_logs (
+		id BIGSERIAL PRIMARY KEY,
+		session_id VARCHAR(64) NOT NULL REFERENCES api_sessions(session_id) ON DELETE CASCADE,
+		message_id VARCHAR(255) NOT NULL,
+		remote_jid VARCHAR(255) NOT NULL,
+		from_me BOOLEAN NOT NULL,
+		status VARCHAR(20) DEFAULT 'PENDING',
+		created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+		CONSTRAINT uq_message_logs UNIQUE (session_id, message_id, remote_jid, from_me)
+	);
+	CREATE INDEX IF NOT EXISTS idx_message_logs_lookup ON message_logs(session_id, message_id);
+	`
+	if _, err = DB.Exec(logTables + webhookQueueSchema); err != nil {
+		log.Fatalf("Failed to create log tables: %v", err)
+	}
+
 	dbLog := waLog.Stdout("Database", "WARN", true)
 	WhatsmeowStore = sqlstore.NewWithDB(DB, "postgres", dbLog)
 	err = WhatsmeowStore.Upgrade(context.Background())
@@ -72,6 +112,59 @@ func GetSessionData(sessionID string) (apiKey string, webhookURL string, status 
 	return
 }
 
+// GetWebhookURL returns the webhook URL of a session using a short-lived cache,
+// so high-frequency events do not hit PostgreSQL on every dispatch.
+func GetWebhookURL(sessionID string) (string, error) {
+	if v, ok := webhookCache.Load(sessionID); ok {
+		e := v.(webhookCacheEntry)
+		if time.Now().Before(e.expiresAt) {
+			return e.url, nil
+		}
+	}
+	_, url, _, _, err := GetSessionData(sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	webhookCache.Store(sessionID, webhookCacheEntry{url: url, expiresAt: time.Now().Add(webhookCacheTTL)})
+	return url, nil
+}
+
+func LogWebhook(sessionID, eventType string, payload []byte, status *int, retryCount int, state string) {
+	var st interface{}
+	if status != nil {
+		st = *status
+	}
+	_, _ = DB.Exec(`INSERT INTO webhook_logs (session_id, event_type, payload, response_status, retry_count, status)
+		VALUES ($1, $2, $3::jsonb, $4, $5, $6)`, sessionID, eventType, string(payload), st, retryCount, state)
+}
+
+func LogMessage(sessionID, messageID, remoteJID string, fromMe bool, status string) {
+	_, _ = DB.Exec(`INSERT INTO message_logs (session_id, message_id, remote_jid, from_me, status)
+		VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, sessionID, messageID, remoteJID, fromMe, status)
+}
+
+// IsOwnMessage reports whether this session sent the message through the API.
+func IsOwnMessage(sessionID, messageID string) bool {
+	var own bool
+	err := DB.QueryRow(`SELECT EXISTS (SELECT 1 FROM message_logs
+		WHERE session_id = $1 AND message_id = $2 AND from_me)`, sessionID, messageID).Scan(&own)
+	return err == nil && own
+}
+
+// UpdateMessageStatus only moves a message forward (SENT -> DELIVERED -> READ).
+func UpdateMessageStatus(sessionID, messageID, status string) {
+	_, _ = DB.Exec(`UPDATE message_logs SET status = $1::varchar
+		WHERE session_id = $2 AND message_id = $3
+		AND status <> 'READ' AND status <> $1::varchar`, status, sessionID, messageID)
+}
+
+func PruneOldLogs() {
+	_, _ = DB.Exec(`DELETE FROM webhook_logs WHERE created_at < NOW() - INTERVAL '7 days'`)
+	_, _ = DB.Exec(`DELETE FROM message_logs WHERE created_at < NOW() - INTERVAL '7 days'`)
+}
+
 func SaveSessionData(sessionID, apiKey, webhookURL, status string) error {
 	query := `
 		INSERT INTO api_sessions (session_id, api_key, webhook_url, status, updated_at)
@@ -83,7 +176,28 @@ func SaveSessionData(sessionID, apiKey, webhookURL, status string) error {
 			updated_at = CURRENT_TIMESTAMP;
 	`
 	_, err := DB.Exec(query, sessionID, apiKey, webhookURL, status)
+	webhookCache.Delete(sessionID)
 	return err
+}
+
+func UpdateSessionAPIKey(sessionID, hashedAPIKey string) (bool, error) {
+	res, err := DB.Exec(`UPDATE api_sessions SET api_key = $1, updated_at = CURRENT_TIMESTAMP WHERE session_id = $2`, hashedAPIKey, sessionID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// UpdateSessionWebhook sets the webhook URL of a session; an empty URL clears it.
+func UpdateSessionWebhook(sessionID, webhookURL string) (bool, error) {
+	res, err := DB.Exec(`UPDATE api_sessions SET webhook_url = NULLIF($1, ''), updated_at = CURRENT_TIMESTAMP WHERE session_id = $2`, webhookURL, sessionID)
+	if err != nil {
+		return false, err
+	}
+	webhookCache.Delete(sessionID)
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func UpdateSessionStatus(sessionID, status string) error {
@@ -101,6 +215,7 @@ func UpdateSessionJID(sessionID, jid, phoneNumber string) error {
 func DeleteSessionData(sessionID string) error {
 	query := `DELETE FROM api_sessions WHERE session_id = $1`
 	_, err := DB.Exec(query, sessionID)
+	webhookCache.Delete(sessionID)
 	return err
 }
 
