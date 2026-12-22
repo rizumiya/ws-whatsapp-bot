@@ -47,6 +47,8 @@ Rekomendasi VPS: DigitalOcean, Linode, AWS EC2, atau VPS lokal ber-OS **Ubuntu 2
 4. **PostgreSQL & Redis**: Anda bisa menginstalnya langsung di VPS atau menggunakan Docker.
 5. **Nginx** (Opsional): Digunakan sebagai Reverse Proxy agar API Anda memiliki domain (contoh: `api.domain.com`) dan bersertifikat SSL (HTTPS).
 
+> Untuk versi Go, ikuti [golang/deploy/README.md](golang/deploy/README.md).
+
 ### Langkah Deploy ke Ubuntu VPS:
 
 **1. Clone atau Upload Kode ke VPS**

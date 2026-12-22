@@ -1,0 +1,21 @@
+services:
+  wa-bot:
+    build: .
+    image: wa-bot:local
+    container_name: wa-bot
+    env_file: .env
+    environment:
+      - PORT=3000
+      - TZ=Asia/Jakarta
+      - DB_HOST=postgres
+      - DB_PORT=5432
+    ports:
+      - "127.0.0.1:3100:3000"
+    restart: unless-stopped
+    mem_limit: 192m
+    networks: [edge, data]
+networks:
+  edge:
+    external: true
+  data:
+    external: true
