@@ -3,10 +3,13 @@ package handlers
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
@@ -76,6 +79,10 @@ func CreateSession(c *fiber.Ctx) error {
 	if err == nil {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "ALREADY_EXISTS", "message": "Session already exists"}})
 	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		// Saving now could overwrite the key of a session that exists after all.
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to save session"}})
+	}
 
 	plainAPIKey := GenerateAPIKey()
 	hashedAPIKey := middlewares.HashAPIKey(plainAPIKey)
@@ -85,6 +92,11 @@ func CreateSession(c *fiber.Ctx) error {
 
 	_, err = whatsapp.InitSession(req.SessionID)
 	if err != nil {
+		// The key was never shown, so remove the session to let the caller try again.
+		log.Printf("Failed to create session %s: %v", req.SessionID, err)
+		if err := database.DeleteSessionData(req.SessionID); err != nil {
+			log.Printf("Failed to clean up session %s: %v", req.SessionID, err)
+		}
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to initialize session"}})
 	}
 

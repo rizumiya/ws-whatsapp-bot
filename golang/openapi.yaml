@@ -253,7 +253,7 @@ paths:
                     error:
                       message: Failed to save session
                 init:
-                  summary: Gagal menyambung ke WhatsApp
+                  summary: Gagal menyambung ke WhatsApp. Sesi tidak disimpan, jadi boleh dicoba lagi
                   value:
                     success: false
                     error:
@@ -1094,6 +1094,13 @@ paths:
                     success: false
                     error:
                       message: Invalid request
+                invalidType:
+                  summary: Tipe media tidak dikenal
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: type must be image, video, audio, document or sticker
                 invalidJid:
                   summary: Format JID salah
                   value:

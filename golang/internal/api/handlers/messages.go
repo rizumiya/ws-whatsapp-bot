@@ -232,6 +232,14 @@ type MediaMsgReq struct {
 	QuotedSender    string `json:"quotedSender"` // author of the quoted message
 }
 
+var mediaTypes = map[string]whatsmeow.MediaType{
+	"image":    whatsmeow.MediaImage,
+	"sticker":  whatsmeow.MediaImage,
+	"video":    whatsmeow.MediaVideo,
+	"audio":    whatsmeow.MediaAudio,
+	"document": whatsmeow.MediaDocument,
+}
+
 func SendMedia(c *fiber.Ctx) error {
 	sessionID := c.Params("sessionId")
 	session, ok := whatsapp.Manager.GetSession(sessionID)
@@ -242,6 +250,10 @@ func SendMedia(c *fiber.Ctx) error {
 	var req MediaMsgReq
 	if err := c.BodyParser(&req); err != nil || req.To == "" || req.Type == "" {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
+	}
+	waMediaType, ok := mediaTypes[req.Type]
+	if !ok {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "type must be image, video, audio, document or sticker"}})
 	}
 
 	jid, ok := parseJID(req.To)
@@ -301,20 +313,6 @@ func SendMedia(c *fiber.Ctx) error {
 
 	if req.Mimetype == "" {
 		req.Mimetype = http.DetectContentType(mediaData)
-	}
-
-	var waMediaType whatsmeow.MediaType
-	switch req.Type {
-	case "image", "sticker":
-		waMediaType = whatsmeow.MediaImage
-	case "video":
-		waMediaType = whatsmeow.MediaVideo
-	case "audio":
-		waMediaType = whatsmeow.MediaAudio
-	case "document":
-		waMediaType = whatsmeow.MediaDocument
-	default:
-		waMediaType = whatsmeow.MediaDocument
 	}
 
 	uploaded, err := session.Client.Upload(context.Background(), mediaData, waMediaType)
