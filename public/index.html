@@ -176,6 +176,30 @@
   </dialog>
 
   <!-- Konfirmasi putuskan -->
+  <dialog id="dlg-key" aria-labelledby="dlg-key-title">
+    <div class="dlg narrow">
+      <header class="dlg-head">
+        <h2 id="dlg-key-title">Buat kunci API baru?</h2>
+      </header>
+      <div class="dlg-body">
+        <p id="key-text"></p>
+        <p id="key-warn" class="muted small">Kunci lama langsung tidak berlaku, jadi aplikasi yang memakainya (mis. n8n) harus diperbarui. Koneksi WhatsApp tidak terputus.</p>
+        <div id="key-result" class="keybox" hidden>
+          <p><strong>Kunci API baru</strong> hanya ditampilkan sekali. Simpan sekarang.</p>
+          <div class="keyrow">
+            <code id="key-value"></code>
+            <button class="btn small" type="button" id="key-copy">Salin</button>
+          </div>
+        </div>
+        <p id="key-error" class="alert bad" role="alert" hidden></p>
+      </div>
+      <footer class="dlg-foot">
+        <button class="btn ghost" type="button" data-close id="key-cancel">Batal</button>
+        <button class="btn primary" type="button" id="key-ok">Buat kunci baru</button>
+      </footer>
+    </div>
+  </dialog>
+
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
     <div class="dlg narrow">
       <header class="dlg-head">

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
@@ -19,11 +20,17 @@ func main() {
 	cfg := config.LoadConfig()
 	database.InitDB(cfg)
 
+	whatsapp.SetDeviceName(cfg.DeviceName)
+	whatsapp.StartLogPruner()
+	whatsapp.StartWebhookWorker()
+
 	// Restore sessions from DB
 	whatsapp.RestoreSessions()
 
 	app := fiber.New(fiber.Config{
-		BodyLimit: 25 * 1024 * 1024, // 25MB
+		BodyLimit: config.ParseSize(cfg.MediaBodyLimit, 25*1024*1024),
+		// Clients often send group JIDs as 123%40g.us.
+		UnescapePath: true,
 	})
 
 	app.Use(recover.New())
@@ -44,18 +51,24 @@ func main() {
 	// Graceful shutdown handling
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-quit
 		log.Println("Shutting down server gracefully...")
-		whatsapp.Manager.DisconnectAll()
-		if database.DB != nil {
-			_ = database.DB.Close()
-		}
-		_ = app.Shutdown()
+		_ = app.ShutdownWithTimeout(3 * time.Second)
 	}()
 
 	log.Printf("Server listening on port %s", cfg.Port)
 	if err := app.Listen(":" + cfg.Port); err != nil {
 		log.Fatalf("Error starting server: %v", err)
 	}
+
+	// Listen returns as soon as a shutdown starts, so wait for running requests first.
+	<-drained
+	// The database closes last because
+	// events may still be queued until every client is disconnected.
+	whatsapp.Manager.DisconnectAll()
+	whatsapp.StopWebhookWorker(4 * time.Second)
+	_ = database.DB.Close()
 }

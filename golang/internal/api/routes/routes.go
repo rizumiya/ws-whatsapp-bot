@@ -21,6 +21,8 @@ func SetupRoutes(app *fiber.App) {
 	sessionID.Post("/pairing-code", handlers.GetPairingCode)
 	sessionID.Post("/restart", handlers.RestartSession)
 	sessionID.Delete("/logout", handlers.LogoutSession)
+	sessionID.Post("/regenerate-key", middlewares.MasterAuth(), handlers.RegenerateAPIKey)
+	sessionID.Patch("/webhook", middlewares.MasterAuth(), handlers.UpdateWebhook)
 
 	// Messaging Endpoints
 	sessionID.Post("/messages/text", handlers.SendText)

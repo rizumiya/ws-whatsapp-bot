@@ -1,150 +1,145 @@
+# Spesifikasi API versi Go. Buka di https://editor.swagger.io atau impor ke Postman.
 openapi: 3.0.3
 info:
   title: WhatsApp Multi-Session Bot API
-  version: 1.0.0
+  version: 1.1.0
   description: |
-    REST API untuk mengirim pesan dan mengelola sesi WhatsApp berbasis Baileys.
+    REST API untuk mengelola banyak nomor WhatsApp dan mengirim/menerima pesan (versi Go, berbasis whatsmeow).
 
     ## Autentikasi
-    Semua endpoint memerlukan API Key di header `x-api-key`.
-    - **Master API Key**: Untuk endpoint admin (buat/hapus sesi). Diambil dari `.env`.
-    - **Session API Key**: Untuk endpoint per-sesi (kirim pesan, grup, dll). Didapat saat membuat sesi baru.
+    Kirim kunci di header `x-api-key: KUNCI` atau `Authorization: Bearer KUNCI`.
 
+    | Kunci | Asal | Dipakai untuk |
+    |---|---|---|
+    | Master API Key | `MASTER_API_KEY` di `.env` | Semua endpoint |
+    | Session API Key | Respons `POST /sessions` | Endpoint milik sesi itu, kecuali `webhook` dan `regenerate-key` |
+
+    ## Format respons
+    Sukses: `{"success": true, "data": {...}}`. Beberapa endpoint memakai `message`, atau hanya `success`.
+    Gagal: `{"success": false, "error": {"code": "...", "message": "..."}}`. `code` tidak selalu ada.
+
+    | Status | Arti |
+    |---|---|
+    | 400 | Body atau parameter salah |
+    | 401 | Kunci API salah atau kosong |
+    | 404 | Sesi/data tidak ada, atau sesi belum tersambung ke WhatsApp |
+    | 413 | File atau body terlalu besar |
+    | 500 | Kesalahan server, atau permintaan ditolak WhatsApp |
+
+    `sessionId` yang tidak ada selalu dijawab 404 lebih dulu, sebelum kunci diperiksa. Alamat yang tidak dikenal dan body yang terlalu besar dijawab dengan teks biasa, bukan JSON.
+    Pesan 500 setelah tanda titik dua berasal dari WhatsApp, jadi isinya bisa berbeda dari contoh.
+
+    ## Menerima pesan (webhook)
+    Pesan masuk dikirim sebagai `POST` ke `webhookUrl` sesi. Atur saat membuat sesi atau lewat `PATCH /sessions/{sessionId}/webhook`. Bentuk payload tiap event ada di bagian **Callbacks** kedua endpoint itu.
+
+    - Header `X-Event-Type` berisi jenis event dan `X-Session-Id` berisi sesi.
+    - Balas dengan status 2xx dalam 15 detik. Kalau gagal, event disimpan dan dicoba lagi setelah 5, 15, 45 detik, 2 menit, 5 menit, lalu tiap 10 menit sampai 24 jam. Event yang tertunda tetap terkirim walaupun server ini di-restart.
+    - Event yang sama bisa datang lebih dari sekali, dan urutannya tidak dijamin. Pakai header `X-Event-Id` untuk mengenali kiriman ulang.
+    - `presence.update` hanya dikirim sekali, tanpa percobaan ulang dan tanpa `X-Event-Id`.
+    - `connection.update` memberi tahu saat nomor terputus lebih dari 30 detik, ditolak WhatsApp, dikeluarkan, atau tersambung lagi. Kalau server ini sendiri yang mati, tidak ada event; pantau `/health` untuk itu.
+    - Webhook tidak ditandatangani. Pakai URL yang sulit ditebak, atau tambahkan token rahasia di URL.
 servers:
-  - url: http://localhost:3000/api/v1
-    description: Local Development Server
-
-components:
-  securitySchemes:
-    MasterApiKey:
-      type: apiKey
-      in: header
-      name: x-api-key
-      description: Master API Key (dari .env) — untuk endpoint admin.
-    SessionApiKey:
-      type: apiKey
-      in: header
-      name: x-api-key
-      description: Session API Key atau Master API Key — untuk endpoint per-sesi.
-
-  schemas:
-    SuccessResponse:
-      type: object
-      properties:
-        success:
-          type: boolean
-          example: true
-
-    ErrorResponse:
-      type: object
-      properties:
-        success:
-          type: boolean
-          example: false
-        error:
-          type: object
-          properties:
-            code:
-              type: string
-            message:
-              type: string
-
-    JID:
-      type: string
-      description: "Format: nomor@s.whatsapp.net (pribadi) atau id@g.us (grup)"
-      example: "628123456789@s.whatsapp.net"
-
-  parameters:
-    SessionId:
-      name: sessionId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: ID sesi yang sudah didaftarkan
-      example: "bot-admin-1"
-
-    GroupJid:
-      name: jid
-      in: path
-      required: true
-      schema:
-        type: string
-      description: "JID grup (format: id@g.us)"
-      example: "120363012345678901@g.us"
-
-    MessageId:
-      name: messageId
-      in: path
-      required: true
-      schema:
-        type: string
-      description: ID pesan WhatsApp
-
+  - url: '{baseUrl}/api/v1'
+    description: Ganti baseUrl dengan alamat server Anda
+    variables:
+      baseUrl:
+        default: http://localhost:3000
 tags:
   - name: Sessions
-    description: Manajemen sesi / akun WhatsApp
+    description: Kelola sesi, kunci API, dan webhook
   - name: Messaging
-    description: Kirim pesan teks, media, lokasi, reaksi, dan revoke
+    description: Kirim pesan dan unduh media
   - name: Groups
-    description: Kelola grup WhatsApp
+    description: Kelola grup
   - name: Chats
-    description: Interaksi chat (read receipt, presence/typing)
+    description: Tanda baca dan indikator mengetik
   - name: Calls
-    description: Melakukan dan menerima panggilan telepon (Accept, Reject, Offer)
-    description: Interaksi chat (read receipt, presence/typing)
-
+    description: Panggilan
+  - name: System
+    description: Status server
 paths:
-  # ──────────────────────────────────────────────
-  #  SESSION ENDPOINTS
-  # ──────────────────────────────────────────────
+  /health:
+    servers:
+      - url: '{baseUrl}'
+        variables:
+          baseUrl:
+            default: http://localhost:3000
+    get:
+      tags:
+        - System
+      operationId: getHealth
+      summary: Cek kesehatan server
+      description: Tanpa autentikasi. Alamatnya di luar prefix `/api/v1`.
+      security: []
+      responses:
+        '200':
+          description: Server berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+                message: Server is healthy
   /sessions:
     get:
-      tags: [Sessions]
-      summary: Daftar Semua Sesi
-      description: Menampilkan semua sesi yang terdaftar di database.
+      tags:
+        - Sessions
+      operationId: listSessions
+      summary: Daftar semua sesi
       security:
         - MasterApiKey: []
       responses:
         '200':
-          description: Daftar sesi berhasil diambil
+          description: Daftar sesi
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: array
                         items:
-                          type: object
-                          properties:
-                            id:
-                              type: string
-                              example: "bot-admin-1"
-                            phone_number:
-                              type: string
-                              example: "628123456789"
-                            status:
-                              type: string
-                              enum: [IDLE, STARTING, QR_PENDING, CONNECTED, DISCONNECTED, LOGGED_OUT]
-                            webhook_url:
-                              type: string
-                              nullable: true
-                            created_at:
-                              type: string
-                              format: date-time
+                          $ref: '#/components/schemas/Session'
+              example:
+                success: true
+                data:
+                  - id: bot-admin-1
+                    status: CONNECTED
+                    runtime: socket
+                    jid: 6281234567890:12@s.whatsapp.net
+                    phone_number: '6281234567890'
+                    webhook_url: https://n8n.example.com/webhook/whatsapp
+                    created_at: '2026-12-01T09:00:00+07:00'
+                    updated_at: '2026-12-22T10:15:30+07:00'
         '401':
-          description: Master API Key tidak valid
-
+          $ref: '#/components/responses/UnauthorizedMaster'
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to retrieve sessions
+                  value:
+                    success: false
+                    error:
+                      message: Failed to retrieve sessions
     post:
-      tags: [Sessions]
-      summary: Buat Sesi Baru
+      tags:
+        - Sessions
+      operationId: createSession
+      summary: Buat sesi baru
       description: |
-        Mendaftarkan nomor WhatsApp baru ke server.
-        Response akan mengembalikan `apiKey` yang **hanya ditampilkan sekali**.
-        Simpan API Key ini baik-baik untuk digunakan di endpoint lainnya.
+        Mendaftarkan sesi dan mulai menyambung ke WhatsApp. Setelah ini ambil QR (`GET /sessions/{sessionId}/qr`) atau minta kode tautan.
+
+        `apiKey` **hanya ditampilkan sekali**. Kalau hilang, pakai `regenerate-key`.
       security:
         - MasterApiKey: []
       requestBody:
@@ -153,66 +148,148 @@ paths:
           application/json:
             schema:
               type: object
-              required: [sessionId]
+              required:
+                - sessionId
               properties:
                 sessionId:
                   type: string
                   minLength: 3
                   maxLength: 64
-                  pattern: '^[a-zA-Z0-9_-]+$'
-                  description: ID unik untuk sesi (hanya alfanumerik, dash, underscore)
-                  example: "bot-admin-1"
+                  pattern: ^[a-zA-Z0-9_-]+$
+                  description: Huruf, angka, `-`, dan `_`
+                  example: bot-admin-1
                 webhookUrl:
                   type: string
                   format: uri
-                  description: URL yang akan menerima notifikasi event (pesan masuk, dsb)
-                  example: "https://my-app.com/webhook"
+                  description: Opsional. URL http/https penerima event
+                  example: https://n8n.example.com/webhook/whatsapp
+            examples:
+              withWebhook:
+                summary: Dengan webhook
+                value:
+                  sessionId: bot-admin-1
+                  webhookUrl: https://n8n.example.com/webhook/whatsapp
+              minimal:
+                summary: Tanpa webhook
+                value:
+                  sessionId: bot-admin-1
       responses:
         '200':
-          description: Sesi berhasil dibuat
+          description: Sesi dibuat
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: object
                         properties:
                           sessionId:
                             type: string
-                            example: "bot-admin-1"
                           apiKey:
                             type: string
-                            description: "⚠️ SIMPAN! Hanya ditampilkan sekali."
-                            example: "a1b2c3d4e5f6..."
+                            description: Session API Key, 64 karakter hex
                           status:
-                            type: string
-                            example: "STARTING"
+                            $ref: '#/components/schemas/SessionStatus'
+              example:
+                success: true
+                data:
+                  sessionId: bot-admin-1
+                  apiKey: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+                  status: STARTING
         '400':
-          description: Sesi sudah ada
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                badSessionId:
+                  summary: Format sessionId salah
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Invalid sessionId format
+                badWebhook:
+                  summary: URL webhook salah
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: webhookUrl must be a valid http or https URL
+                exists:
+                  summary: sessionId sudah dipakai
+                  value:
+                    success: false
+                    error:
+                      code: ALREADY_EXISTS
+                      message: Session already exists
         '401':
-          description: Master API Key tidak valid
-
+          $ref: '#/components/responses/UnauthorizedMaster'
+        '500':
+          description: Kesalahan server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                save:
+                  summary: Gagal menyimpan
+                  value:
+                    success: false
+                    error:
+                      message: Failed to save session
+                init:
+                  summary: Gagal menyambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Failed to initialize session
+      callbacks:
+        messagesUpsert:
+          $ref: '#/components/callbacks/messagesUpsert'
+        messageReceiptUpdate:
+          $ref: '#/components/callbacks/messageReceiptUpdate'
+        presenceUpdate:
+          $ref: '#/components/callbacks/presenceUpdate'
+        callOffer:
+          $ref: '#/components/callbacks/callOffer'
+        connectionUpdate:
+          $ref: '#/components/callbacks/connectionUpdate'
   /sessions/{sessionId}/status:
     get:
-      tags: [Sessions]
-      summary: Cek Status Sesi
-      description: Mengembalikan informasi detail sesi (status koneksi, nomor telepon, dll).
+      tags:
+        - Sessions
+      operationId: getSessionStatus
+      summary: Status sesi
+      description: '`status` adalah status terakhir di database, `runtime` adalah keadaan koneksi saat ini. `webhook_url` berisi string kosong kalau webhook tidak diatur.'
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       responses:
         '200':
-          description: Status sesi berhasil diambil
+          description: Status sesi
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: object
@@ -222,54 +299,139 @@ paths:
                           phone_number:
                             type: string
                           status:
-                            type: string
-                            enum: [IDLE, STARTING, QR_PENDING, CONNECTED, DISCONNECTED, LOGGED_OUT]
+                            $ref: '#/components/schemas/SessionStatus'
                           webhook_url:
                             type: string
-                            nullable: true
+                          runtime:
+                            $ref: '#/components/schemas/Runtime'
+              example:
+                success: true
+                data:
+                  id: bot-admin-1
+                  phone_number: '6281234567890'
+                  status: CONNECTED
+                  webhook_url: https://n8n.example.com/webhook/whatsapp
+                  runtime: socket
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
         '404':
           description: Sesi tidak ditemukan
-
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
   /sessions/{sessionId}/qr:
     get:
-      tags: [Sessions]
-      summary: Ambil QR Code
-      description: |
-        Mengambil string QR Code yang bisa di-scan melalui WhatsApp > Linked Devices.
-        QR hanya tersedia selama ~60 detik setelah sesi dibuat.
-        Gunakan library seperti `qrcode` untuk mengubah string ini menjadi gambar QR.
+      tags:
+        - Sessions
+      operationId: getSessionQr
+      summary: Ambil kode QR
+      description: QR berganti berkala, jadi panggil ulang tiap beberapa detik sampai status `CONNECTED`.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       responses:
         '200':
-          description: QR Code berhasil diambil
+          description: QR tersedia
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: object
                         properties:
                           qr:
                             type: string
-                            description: String QR yang perlu dirender menjadi gambar QR Code
+                            description: Isi QR mentah
+                          qrImage:
+                            type: string
+                            description: PNG 320px sebagai data URL, bisa langsung dipakai di `<img src>`
+              example:
+                success: true
+                data:
+                  qr: 2@AbCdEf...,GhIjKl...,MnOpQr...
+                  qrImage: data:image/png;base64,iVBORw0KGgoAAAANSUhEUg...
+        '400':
+          description: Sesi sudah tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                connected:
+                  summary: Tidak perlu QR
+                  value:
+                    success: false
+                    error:
+                      message: Session already connected
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
         '404':
-          description: QR tidak tersedia (sesi mungkin sudah terhubung atau belum dimulai)
-
+          description: QR atau sesi tidak tersedia
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notActive:
+                  summary: Sesi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not active
+                qrNotReady:
+                  summary: QR belum siap atau kedaluwarsa
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: QR not available, wait or restart
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to render QR image
+                  value:
+                    success: false
+                    error:
+                      message: Failed to render QR image
   /sessions/{sessionId}/pairing-code:
     post:
-      tags: [Sessions]
-      summary: Minta Pairing Code (Login tanpa QR)
-      description: |
-        Alternatif login tanpa scan QR. Server akan mengirim kode 8 digit
-        yang bisa dimasukkan di WhatsApp > Linked Devices > Link with phone number.
+      tags:
+        - Sessions
+      operationId: requestPairingCode
+      summary: Minta kode tautan (tanpa QR)
+      description: 'Masukkan kode di HP: **Perangkat tertaut → Tautkan perangkat → Tautkan dengan nomor telepon**.'
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -278,89 +440,152 @@ paths:
           application/json:
             schema:
               type: object
-              required: [phoneNumber]
+              required:
+                - phoneNumber
               properties:
                 phoneNumber:
                   type: string
-                  description: Nomor telepon tanpa +, spasi, atau tanda hubung
-                  example: "628123456789"
+                  description: Format internasional, tanpa `+` dan tanpa awalan 0
+                  example: '6281234567890'
+            examples:
+              default:
+                summary: Nomor Indonesia
+                value:
+                  phoneNumber: '6281234567890'
       responses:
         '200':
-          description: Pairing code berhasil digenerate
+          description: Kode dibuat
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: object
                         properties:
                           code:
                             type: string
-                            description: Kode 8 digit untuk dimasukkan di WhatsApp
-                            example: "ABCD-EFGH"
+              example:
+                success: true
+                data:
+                  code: ABCD-1234
         '400':
-          description: Socket belum aktif
-
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                notActive:
+                  summary: Sesi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      code: NOT_ACTIVE
+                      message: Session not active
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to get pairing code
+                  value:
+                    success: false
+                    error:
+                      code: PAIRING_ERROR
+                      message: 'Failed to get pairing code: phone number too short'
   /sessions/{sessionId}/restart:
     post:
-      tags: [Sessions]
-      summary: Restart Sesi
-      description: Menutup koneksi sesi lalu membuat koneksi ulang tanpa menghapus kredensial.
+      tags:
+        - Sessions
+      operationId: restartSession
+      summary: Sambungkan ulang sesi
+      description: Menutup koneksi lama lalu menyambung lagi. Kalau belum tertaut, QR baru dibuat.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       responses:
         '200':
-          description: Restart berhasil dimulai
+          description: Restart dimulai
           content:
             application/json:
               schema:
-                allOf:
-                  - $ref: '#/components/schemas/SuccessResponse'
-                  - type: object
-                    properties:
-                      message:
-                        type: string
-                        example: "Session restart initiated"
-
-  /sessions/{sessionId}/logout:
-    delete:
-      tags: [Sessions]
-      summary: Logout & Hapus Sesi
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+                message: Session restart initiated
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to restart session
+                  value:
+                    success: false
+                    error:
+                      message: Failed to restart session
+  /sessions/{sessionId}/webhook:
+    patch:
+      tags:
+        - Sessions
+      operationId: updateSessionWebhook
+      summary: Ubah atau matikan webhook
       description: |
-        Melakukan logout dari WhatsApp, menghapus kredensial auth dari database,
-        dan menghapus socket dari memory. Sesi tidak bisa dipulihkan setelah ini.
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-      responses:
-        '200':
-          description: Logout berhasil
-          content:
-            application/json:
-              schema:
-                allOf:
-                  - $ref: '#/components/schemas/SuccessResponse'
-                  - type: object
-                    properties:
-                      message:
-                        type: string
-                        example: "Session logged out and deleted"
+        Mengganti `webhookUrl` tanpa memutus koneksi WhatsApp. Kirim `null` atau string kosong untuk mematikan webhook.
 
-  # ──────────────────────────────────────────────
-  #  MESSAGING ENDPOINTS
-  # ──────────────────────────────────────────────
-  /sessions/{sessionId}/messages/text:
-    post:
-      tags: [Messaging]
-      summary: Kirim Pesan Teks
+        Hanya **Master API Key**, karena server sendiri yang akan mengirim permintaan ke URL ini. Event baru langsung memakai URL baru; percobaan ulang yang sudah terjadwal tetap menuju URL lama.
       security:
-        - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -369,29 +594,387 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, text]
+              required:
+                - webhookUrl
+              properties:
+                webhookUrl:
+                  type: string
+                  nullable: true
+                  description: URL http/https, atau `null`/kosong untuk mematikan
+            examples:
+              set:
+                summary: Ganti URL
+                value:
+                  webhookUrl: https://n8n.example.com/webhook/whatsapp
+              clear:
+                summary: Matikan webhook
+                value:
+                  webhookUrl: null
+      responses:
+        '200':
+          description: Webhook diperbarui
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          sessionId:
+                            type: string
+                          webhookUrl:
+                            type: string
+                            nullable: true
+                            description: '`null` kalau webhook mati'
+              examples:
+                set:
+                  summary: URL diganti
+                  value:
+                    success: true
+                    data:
+                      sessionId: bot-admin-1
+                      webhookUrl: https://n8n.example.com/webhook/whatsapp
+                clear:
+                  summary: Webhook dimatikan
+                  value:
+                    success: true
+                    data:
+                      sessionId: bot-admin-1
+                      webhookUrl: null
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, webhookUrl tidak dikirim, atau bukan teks
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                badWebhook:
+                  summary: URL webhook salah
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: webhookUrl must be a valid http or https URL
+        '401':
+          $ref: '#/components/responses/UnauthorizedMasterOnSession'
+        '404':
+          description: Sesi tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to update webhook
+                  value:
+                    success: false
+                    error:
+                      message: Failed to update webhook
+      callbacks:
+        messagesUpsert:
+          $ref: '#/components/callbacks/messagesUpsert'
+        messageReceiptUpdate:
+          $ref: '#/components/callbacks/messageReceiptUpdate'
+        presenceUpdate:
+          $ref: '#/components/callbacks/presenceUpdate'
+        callOffer:
+          $ref: '#/components/callbacks/callOffer'
+        connectionUpdate:
+          $ref: '#/components/callbacks/connectionUpdate'
+  /sessions/{sessionId}/regenerate-key:
+    post:
+      tags:
+        - Sessions
+      operationId: regenerateSessionKey
+      summary: Buat ulang kunci API sesi
+      description: Kunci lama langsung tidak berlaku, koneksi WhatsApp tidak terputus. Kunci baru **hanya ditampilkan sekali**. Hanya Master API Key.
+      security:
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Kunci baru
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          sessionId:
+                            type: string
+                          apiKey:
+                            type: string
+              example:
+                success: true
+                data:
+                  sessionId: bot-admin-1
+                  apiKey: a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90
+        '401':
+          $ref: '#/components/responses/UnauthorizedMasterOnSession'
+        '404':
+          description: Sesi tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+        '500':
+          description: Kesalahan server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                generate:
+                  summary: Kunci gagal dibuat
+                  value:
+                    success: false
+                    error:
+                      message: Failed to generate API key
+                update:
+                  summary: Kunci gagal disimpan
+                  value:
+                    success: false
+                    error:
+                      message: Failed to update API key
+  /sessions/{sessionId}/logout:
+    delete:
+      tags:
+        - Sessions
+      operationId: logoutSession
+      summary: Logout dan hapus sesi
+      description: Mengeluarkan perangkat dari WhatsApp, lalu menghapus sesi, kunci API, dan log-nya. **Tidak bisa dibatalkan.**
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Sesi dihapus
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+                message: Session logged out and deleted
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+  /sessions/{sessionId}/messages/text:
+    post:
+      tags:
+        - Messaging
+      operationId: sendText
+      summary: Kirim pesan teks
+      description: Menampilkan "sedang mengetik" sekitar 0,7 detik sebelum mengirim.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - to
+                - text
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 text:
                   type: string
                   minLength: 1
-                  example: "Halo dari API!"
                 quotedMessageId:
                   type: string
-                  description: ID pesan yang ingin di-reply/quote (opsional)
+                  description: ID pesan yang dibalas (opsional)
+                  example: 3EB0C767D26A1B2C3D4E
+                quotedSender:
+                  type: string
+                  description: 'JID penulis pesan yang dibalas. Kalau kosong: pesan yang dikirim lewat API ini dikenali otomatis, dan di chat pribadi dianggap milik lawan bicara. **Wajib** untuk pesan orang lain di grup; isi dengan `Info.Sender` dari webhook'
+                  example: 98765432101234@lid
+            examples:
+              private:
+                summary: Chat pribadi
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  text: Halo dari API!
+              group:
+                summary: Ke grup
+                value:
+                  to: 120363012345678901@g.us
+                  text: Halo semua!
+              reply:
+                summary: Membalas pesan
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  text: Siap, diproses.
+                  quotedMessageId: 3EB0C767D26A1B2C3D4E
+              replyGroup:
+                summary: Membalas pesan di grup
+                value:
+                  to: 120363012345678901@g.us
+                  text: Setuju
+                  quotedMessageId: 3EB0C767D26A1B2C3D4E
+                  quotedSender: 98765432101234@lid
       responses:
         '200':
-          description: Pesan berhasil terkirim
+          description: Pesan terkirim
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          messageId:
+                            type: string
+                            description: Simpan untuk react, revoke, atau quote
+              example:
+                success: true
+                data:
+                  messageId: 3EB0C767D26A1B2C3D4E
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+                quotedSenderInvalid:
+                  summary: quotedSender salah format
+                  value:
+                    success: false
+                    error:
+                      message: Invalid quotedSender JID
+                quotedSenderRequired:
+                  summary: quotedSender kosong untuk pesan orang lain di grup
+                  value:
+                    success: false
+                    error:
+                      message: quotedSender is required for group messages not sent through this API
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
         '500':
-          description: Gagal mengirim pesan
-
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to send text
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to send text: server returned error 479'
   /sessions/{sessionId}/messages/media:
     post:
-      tags: [Messaging]
-      summary: Kirim Media (Gambar/Video/Audio/Dokumen/Sticker)
+      tags:
+        - Messaging
+      operationId: sendMedia
+      summary: Kirim media
+      description: |
+        Isi salah satu dari `url` atau `base64`; kalau keduanya ada, `base64` yang dipakai.
+
+        - File dari `url` maksimal 20 MB, batas waktu 15 detik, dan alamat lokal/privat ditolak.
+        - Ukuran seluruh body dibatasi `MEDIA_BODY_LIMIT` (default 25mb). Base64 membesarkan file sekitar 1/3, jadi file aslinya maksimal sekitar 18 MB.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -400,57 +983,252 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, type]
+              required:
+                - to
+                - type
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 type:
                   type: string
-                  enum: [image, video, audio, document, sticker]
-                  description: Jenis media
+                  enum:
+                    - image
+                    - video
+                    - audio
+                    - document
+                    - sticker
                 url:
                   type: string
                   format: uri
-                  description: URL publik ke file media (pilih salah satu url ATAU base64)
-                  example: "https://contoh.com/gambar.jpg"
+                  description: URL publik file
                 base64:
                   type: string
-                  description: |
-                    Konten file dalam format Base64, boleh juga data URL (`data:image/png;base64,...`).
-                    Pilih salah satu url ATAU base64. Seluruh badan permintaan dibatasi
-                    MEDIA_BODY_LIMIT (default 25mb, kira-kira file 18 MB); file lebih besar kirim lewat url.
-                    Melebihi batas -> 413 PAYLOAD_TOO_LARGE.
+                  description: Isi file. Prefix `data:...;base64,` boleh ada
                 caption:
                   type: string
-                  description: Teks keterangan (untuk image, video, document)
-                  example: "Lihat foto ini!"
+                  description: Untuk image dan video
                 fileName:
                   type: string
-                  description: Nama file (khusus untuk type document)
-                  example: "laporan.pdf"
+                  description: Untuk document
                 mimetype:
                   type: string
-                  description: MIME type file (opsional, auto-detect jika tidak diisi)
-                  example: "image/jpeg"
+                  description: Kalau kosong, dideteksi otomatis
+                  example: image/jpeg
                 ptt:
                   type: boolean
-                  description: "Kirim sebagai voice note? (khusus type: audio)"
                   default: false
+                  description: 'Untuk audio: kirim sebagai voice note'
                 quotedMessageId:
                   type: string
-                  description: ID pesan yang ingin di-reply/quote (opsional)
+                  description: ID pesan yang dibalas (opsional)
+                  example: 3EB0C767D26A1B2C3D4E
+                quotedSender:
+                  type: string
+                  description: 'JID penulis pesan yang dibalas. Kalau kosong: pesan yang dikirim lewat API ini dikenali otomatis, dan di chat pribadi dianggap milik lawan bicara. **Wajib** untuk pesan orang lain di grup; isi dengan `Info.Sender` dari webhook'
+                  example: 98765432101234@lid
+            examples:
+              imageUrl:
+                summary: Gambar dari URL
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  type: image
+                  url: https://example.com/foto.jpg
+                  caption: Foto produk
+              documentBase64:
+                summary: Dokumen base64
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  type: document
+                  base64: JVBERi0xLjQK...
+                  fileName: invoice.pdf
+                  mimetype: application/pdf
+              voiceNote:
+                summary: Voice note
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  type: audio
+                  url: https://example.com/suara.ogg
+                  mimetype: audio/ogg; codecs=opus
+                  ptt: true
+              sticker:
+                summary: Stiker WebP
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  type: sticker
+                  url: https://example.com/stiker.webp
+                  mimetype: image/webp
       responses:
         '200':
-          description: Media berhasil terkirim
+          description: Pesan terkirim
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          messageId:
+                            type: string
+                            description: Simpan untuk react, revoke, atau quote
+              example:
+                success: true
+                data:
+                  messageId: 3EB0C767D26A1B2C3D4E
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+                quotedSenderInvalid:
+                  summary: quotedSender salah format
+                  value:
+                    success: false
+                    error:
+                      message: Invalid quotedSender JID
+                quotedSenderRequired:
+                  summary: quotedSender kosong untuk pesan orang lain di grup
+                  value:
+                    success: false
+                    error:
+                      message: quotedSender is required for group messages not sent through this API
+                noSource:
+                  summary: url dan base64 kosong
+                  value:
+                    success: false
+                    error:
+                      message: Must provide url or base64
+                badBase64:
+                  summary: Base64 rusak
+                  value:
+                    success: false
+                    error:
+                      message: Invalid base64 string
+                badScheme:
+                  summary: Bukan http/https
+                  value:
+                    success: false
+                    error:
+                      message: only http and https media URLs are allowed
+                localHost:
+                  summary: Hostname lokal
+                  value:
+                    success: false
+                    error:
+                      message: fetching media from local or internal hostnames is not allowed
+                privateIp:
+                  summary: IP privat
+                  value:
+                    success: false
+                    error:
+                      message: fetching media from private or loopback IP addresses is not allowed
+                privateDns:
+                  summary: Domain mengarah ke IP privat
+                  value:
+                    success: false
+                    error:
+                      message: media URL resolves to a private or disallowed IP address
+                dns:
+                  summary: Domain tidak ditemukan
+                  value:
+                    success: false
+                    error:
+                      message: failed to resolve media URL hostname
+                fetch:
+                  summary: File gagal diambil
+                  value:
+                    success: false
+                    error:
+                      message: Failed to fetch media from URL
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '413':
+          description: File atau body terlalu besar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                success: false
+                error:
+                  message: Remote media exceeds 20 MB limit
+            text/plain:
+              schema:
+                type: string
+              example: Request Entity Too Large
         '500':
-          description: Gagal mengirim media
-
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                read:
+                  summary: Unduhan terputus
+                  value:
+                    success: false
+                    error:
+                      message: Failed to read media body
+                upload:
+                  summary: Upload ke WhatsApp gagal
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to upload media: context deadline exceeded'
+                send:
+                  summary: Pengiriman gagal
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to send media: server returned error 479'
   /sessions/{sessionId}/messages/location:
     post:
-      tags: [Messaging]
-      summary: Kirim Lokasi
+      tags:
+        - Messaging
+      operationId: sendLocation
+      summary: Kirim lokasi
+      description: Nilai `0` pada latitude atau longitude dianggap kosong dan ditolak.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -459,35 +1237,118 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, latitude, longitude]
+              required:
+                - to
+                - latitude
+                - longitude
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 latitude:
                   type: number
-                  example: -6.2088
+                  format: double
                 longitude:
                   type: number
-                  example: 106.8456
+                  format: double
                 name:
                   type: string
-                  description: Nama tempat (opsional)
-                  example: "Monas"
                 address:
                   type: string
-                  description: Alamat lengkap (opsional)
-                  example: "Jakarta Pusat, DKI Jakarta"
+            examples:
+              default:
+                summary: Monas
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  latitude: -6.1754
+                  longitude: 106.8272
+                  name: Monas
+                  address: Gambir, Jakarta Pusat
       responses:
         '200':
-          description: Lokasi berhasil terkirim
-
+          description: Pesan terkirim
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          messageId:
+                            type: string
+                            description: Simpan untuk react, revoke, atau quote
+              example:
+                success: true
+                data:
+                  messageId: 3EB0C767D26A1B2C3D4E
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to send location
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to send location: server returned error 479'
   /sessions/{sessionId}/messages/react:
     post:
-      tags: [Messaging]
-      summary: Beri Reaksi Emoji pada Pesan
-      description: Kirim string kosong pada `emoji` untuk menghapus reaksi.
+      tags:
+        - Messaging
+      operationId: sendReaction
+      summary: Beri reaksi emoji
+      description: Kirim `emoji` kosong untuk menghapus reaksi.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -496,27 +1357,124 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, messageId, emoji]
+              required:
+                - to
+                - messageId
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 messageId:
                   type: string
-                  description: ID pesan yang ingin diberi reaksi
                 emoji:
                   type: string
-                  description: "Emoji reaksi. Kirim string kosong ('') untuk menghapus reaksi."
-                  example: "❤️"
+                sender:
+                  type: string
+                  description: 'JID penulis pesan yang diberi reaksi. Kalau kosong: pesan yang dikirim lewat API ini dikenali otomatis, dan di chat pribadi dianggap milik lawan bicara. **Wajib** untuk pesan orang lain di grup; isi dengan `Info.Sender` dari webhook'
+            examples:
+              add:
+                summary: Beri reaksi
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  messageId: 3EB0C767D26A1B2C3D4E
+                  emoji: 👍
+              group:
+                summary: Pesan orang lain di grup
+                value:
+                  to: 120363012345678901@g.us
+                  messageId: 3EB0C767D26A1B2C3D4E
+                  emoji: 👍
+                  sender: 98765432101234@lid
+              remove:
+                summary: Hapus reaksi
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  messageId: 3EB0C767D26A1B2C3D4E
+                  emoji: ''
       responses:
         '200':
-          description: Reaksi berhasil dikirim
-
+          description: Reaksi terkirim
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+                senderInvalid:
+                  summary: sender salah format
+                  value:
+                    success: false
+                    error:
+                      message: Invalid sender JID
+                senderRequired:
+                  summary: sender kosong untuk pesan orang lain di grup
+                  value:
+                    success: false
+                    error:
+                      message: sender is required for group messages not sent through this API
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to react
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to react: server returned error 479'
   /sessions/{sessionId}/messages/revoke:
     post:
-      tags: [Messaging]
-      summary: Tarik / Hapus Pesan (Unsend)
+      tags:
+        - Messaging
+      operationId: revokeMessage
+      summary: Tarik pesan (hapus untuk semua)
+      description: Hanya untuk pesan yang dikirim sesi ini sendiri.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -525,54 +1483,156 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, messageId]
+              required:
+                - to
+                - messageId
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 messageId:
                   type: string
-                  description: ID pesan yang ingin ditarik/dihapus
-                fromMe:
-                  type: boolean
-                  description: Apakah pesan ini dikirim oleh akun ini?
-                  default: true
+            examples:
+              default:
+                summary: Tarik pesan
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  messageId: 3EB0C767D26A1B2C3D4E
       responses:
         '200':
-          description: Pesan berhasil ditarik
-
+          description: Permintaan tarik pesan terkirim
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to revoke
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to revoke: server returned error 479'
   /sessions/{sessionId}/messages/{messageId}/download:
     get:
-      tags: [Messaging]
-      summary: Unduh Media dari Pesan
-      description: |
-        Mengunduh file media (gambar/video/audio/dokumen) dari pesan yang masuk.
-        Media di-cache selama 24 jam setelah diterima. Setelah 24 jam, media tidak bisa diunduh lagi.
-        Response berupa binary file (bukan JSON).
+      tags:
+        - Messaging
+      operationId: downloadMedia
+      summary: Unduh media dari pesan masuk
+      description: '`messageId` diambil dari `Info.ID` pada event `messages.upsert`. Media hanya tersedia 24 jam setelah pesan diterima dan hilang kalau server di-restart.'
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
         - $ref: '#/components/parameters/MessageId'
       responses:
         '200':
-          description: File media berhasil diunduh
+          description: Isi file. `Content-Type` mengikuti jenis medianya
           content:
-            application/octet-stream:
+            '*/*':
               schema:
                 type: string
                 format: binary
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
         '404':
-          description: Media tidak ditemukan di cache (sudah melewati 24 jam)
-
-  # ──────────────────────────────────────────────
-  #  GROUP ENDPOINTS
-  # ──────────────────────────────────────────────
+          description: Sesi atau media tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+                notCached:
+                  summary: Media tidak ada di cache
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Message media not found in cache. Media messages are only cached for 24 hours.
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to download media
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to download media: download failed with status code 410'
   /sessions/{sessionId}/groups:
     post:
-      tags: [Groups]
-      summary: Buat Grup Baru
+      tags:
+        - Groups
+      operationId: createGroup
+      summary: Buat grup
+      description: Peserta dengan format JID salah dilewati tanpa error.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -581,232 +1641,880 @@ paths:
           application/json:
             schema:
               type: object
-              required: [subject, participants]
+              required:
+                - subject
+                - participants
               properties:
                 subject:
                   type: string
-                  minLength: 1
-                  maxLength: 100
                   description: Nama grup
-                  example: "Grup Kerja Tim A"
                 participants:
                   type: array
                   minItems: 1
                   items:
-                    $ref: '#/components/schemas/JID'
-                  description: Daftar JID anggota yang akan ditambahkan
-                  example: ["628111111111@s.whatsapp.net", "628222222222@s.whatsapp.net"]
+                    $ref: '#/components/schemas/Jid'
+            examples:
+              default:
+                summary: Grup dua peserta
+                value:
+                  subject: Tim Marketing
+                  participants:
+                    - 6281234567890@s.whatsapp.net
+                    - 6289876543210@s.whatsapp.net
       responses:
         '200':
-          description: Grup berhasil dibuat
-
-  /sessions/{sessionId}/groups/{jid}:
-    get:
-      tags: [Groups]
-      summary: Ambil Info / Metadata Grup
-      description: Menampilkan nama grup, deskripsi, daftar anggota, dan admin.
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      responses:
-        '200':
-          description: Metadata grup berhasil diambil
-
-  /sessions/{sessionId}/groups/{jid}/participants/add:
-    post:
-      tags: [Groups]
-      summary: Tambah Anggota ke Grup
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [participants]
-              properties:
-                participants:
-                  type: array
-                  minItems: 1
-                  items:
-                    $ref: '#/components/schemas/JID'
-                  example: ["628333333333@s.whatsapp.net"]
-      responses:
-        '200':
-          description: Anggota berhasil ditambahkan
-
-  /sessions/{sessionId}/groups/{jid}/participants/remove:
-    post:
-      tags: [Groups]
-      summary: Keluarkan Anggota dari Grup
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [participants]
-              properties:
-                participants:
-                  type: array
-                  minItems: 1
-                  items:
-                    $ref: '#/components/schemas/JID'
-      responses:
-        '200':
-          description: Anggota berhasil dikeluarkan
-
-  /sessions/{sessionId}/groups/{jid}/participants/promote:
-    post:
-      tags: [Groups]
-      summary: Jadikan Anggota sebagai Admin
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [participants]
-              properties:
-                participants:
-                  type: array
-                  minItems: 1
-                  items:
-                    $ref: '#/components/schemas/JID'
-      responses:
-        '200':
-          description: Anggota berhasil di-promote
-
-  /sessions/{sessionId}/groups/{jid}/participants/demote:
-    post:
-      tags: [Groups]
-      summary: Turunkan Admin Menjadi Anggota Biasa
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [participants]
-              properties:
-                participants:
-                  type: array
-                  minItems: 1
-                  items:
-                    $ref: '#/components/schemas/JID'
-      responses:
-        '200':
-          description: Admin berhasil di-demote
-
-  /sessions/{sessionId}/groups/{jid}/subject:
-    patch:
-      tags: [Groups]
-      summary: Ubah Nama Grup
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [subject]
-              properties:
-                subject:
-                  type: string
-                  minLength: 1
-                  maxLength: 100
-                  example: "Nama Grup Baru"
-      responses:
-        '200':
-          description: Nama grup berhasil diubah
-
-  /sessions/{sessionId}/groups/{jid}/description:
-    patch:
-      tags: [Groups]
-      summary: Ubah Deskripsi Grup
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [description]
-              properties:
-                description:
-                  type: string
-                  example: "Deskripsi baru untuk grup ini"
-      responses:
-        '200':
-          description: Deskripsi grup berhasil diubah
-
-  /sessions/{sessionId}/groups/{jid}/invite:
-    get:
-      tags: [Groups]
-      summary: Ambil Link Undangan Grup
-      security:
-        - SessionApiKey: []
-      parameters:
-        - $ref: '#/components/parameters/SessionId'
-        - $ref: '#/components/parameters/GroupJid'
-      responses:
-        '200':
-          description: Link undangan berhasil diambil
+          description: Grup dibuat
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          jid:
+                            type: string
+              example:
+                success: true
+                data:
+                  jid: 120363012345678901@g.us
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to create group
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to create group: info query returned status 400: bad-request'
+  /sessions/{sessionId}/groups/{jid}:
+    get:
+      tags:
+        - Groups
+      operationId: getGroupInfo
+      summary: Info grup
+      description: Nama field mengikuti struktur whatsmeow (huruf besar di awal).
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      responses:
+        '200':
+          description: Info grup
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        $ref: '#/components/schemas/GroupInfo'
+              example:
+                success: true
+                data:
+                  JID: 120363012345678901@g.us
+                  OwnerJID: 98765432101234@lid
+                  OwnerPN: 6281234567890@s.whatsapp.net
+                  Name: Tim Marketing
+                  NameSetAt: '2026-12-01T09:00:00+07:00'
+                  NameSetBy: 98765432101234@lid
+                  NameSetByPN: 6281234567890@s.whatsapp.net
+                  Topic: Koordinasi harian
+                  TopicID: 3EB0A1B2C3D4
+                  TopicSetAt: '2026-12-01T09:05:00+07:00'
+                  TopicSetBy: 98765432101234@lid
+                  TopicSetByPN: 6281234567890@s.whatsapp.net
+                  TopicDeleted: false
+                  IsLocked: false
+                  IsAnnounce: false
+                  AnnounceVersionID: ''
+                  IsEphemeral: false
+                  DisappearingTimer: 0
+                  IsIncognito: false
+                  IsParent: false
+                  DefaultMembershipApprovalMode: ''
+                  LinkedParentJID: ''
+                  IsDefaultSubGroup: false
+                  IsJoinApprovalRequired: false
+                  AddressingMode: lid
+                  GroupCreated: '2026-12-01T09:00:00+07:00'
+                  CreatorCountryCode: '62'
+                  ParticipantVersionID: '1764554400000000'
+                  Participants:
+                    - JID: 98765432101234@lid
+                      PhoneNumber: 6281234567890@s.whatsapp.net
+                      LID: 98765432101234@lid
+                      IsAdmin: true
+                      IsSuperAdmin: true
+                      DisplayName: ''
+                      Error: 0
+                      AddRequest: null
+                  ParticipantCount: 1
+                  MemberAddMode: admin_add
+                  Suspended: false
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to get group info
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to get group info: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/participants/add:
+    post:
+      tags:
+        - Groups
+      operationId: addParticipants
+      summary: Tambah peserta
+      description: 'Sesi harus menjadi admin grup. Respons sukses tidak menjamin semua nomor masuk: privasi nomor tertentu bisa menolak. Cek lewat info grup.'
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - participants
+              properties:
+                participants:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/Jid'
+            examples:
+              default:
+                summary: Satu peserta
+                value:
+                  participants:
+                    - 6281234567890@s.whatsapp.net
+      responses:
+        '200':
+          description: Permintaan diterima WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to add participants
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to add participants: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/participants/remove:
+    post:
+      tags:
+        - Groups
+      operationId: removeParticipants
+      summary: Keluarkan peserta
+      description: Sesi harus menjadi admin grup.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - participants
+              properties:
+                participants:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/Jid'
+            examples:
+              default:
+                summary: Satu peserta
+                value:
+                  participants:
+                    - 6281234567890@s.whatsapp.net
+      responses:
+        '200':
+          description: Permintaan diterima WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to remove participants
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to remove participants: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/participants/promote:
+    post:
+      tags:
+        - Groups
+      operationId: promoteParticipants
+      summary: Jadikan admin
+      description: Sesi harus menjadi admin grup.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - participants
+              properties:
+                participants:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/Jid'
+            examples:
+              default:
+                summary: Satu peserta
+                value:
+                  participants:
+                    - 6281234567890@s.whatsapp.net
+      responses:
+        '200':
+          description: Permintaan diterima WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to promote participants
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to promote participants: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/participants/demote:
+    post:
+      tags:
+        - Groups
+      operationId: demoteParticipants
+      summary: Turunkan dari admin
+      description: Sesi harus menjadi admin grup.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - participants
+              properties:
+                participants:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/Jid'
+            examples:
+              default:
+                summary: Satu peserta
+                value:
+                  participants:
+                    - 6281234567890@s.whatsapp.net
+      responses:
+        '200':
+          description: Permintaan diterima WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to demote participants
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to demote participants: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/subject:
+    patch:
+      tags:
+        - Groups
+      operationId: updateGroupSubject
+      summary: Ubah nama grup
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - subject
+              properties:
+                subject:
+                  type: string
+                  minLength: 1
+            examples:
+              default:
+                summary: Nama baru
+                value:
+                  subject: Tim Marketing 2027
+      responses:
+        '200':
+          description: Nama diubah
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to update subject
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to update subject: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/description:
+    patch:
+      tags:
+        - Groups
+      operationId: updateGroupDescription
+      summary: Ubah deskripsi grup
+      description: Kirim string kosong untuk menghapus deskripsi.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                description:
+                  type: string
+            examples:
+              default:
+                summary: Deskripsi baru
+                value:
+                  description: Koordinasi harian tim
+      responses:
+        '200':
+          description: Deskripsi diubah
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                info:
+                  summary: Info grup gagal dibaca
+                  value:
+                    success: false
+                    error:
+                      message: Failed to get group info to update description
+                update:
+                  summary: Perubahan ditolak
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to update description: info query returned status 403: forbidden'
+  /sessions/{sessionId}/groups/{jid}/invite:
+    get:
+      tags:
+        - Groups
+      operationId: getGroupInvite
+      summary: Ambil link undangan
+      description: Sesi harus menjadi admin grup.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/GroupJid'
+      responses:
+        '200':
+          description: Link undangan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: object
                         properties:
                           code:
                             type: string
-                            example: "AbCdEfGhIjK"
                           url:
                             type: string
-                            example: "https://chat.whatsapp.com/AbCdEfGhIjK"
-
-  # ──────────────────────────────────────────────
-  #  CHAT ENDPOINTS
-  # ──────────────────────────────────────────────
+              example:
+                success: true
+                data:
+                  code: AbCdEfGhIjKlMnOpQrStUv
+                  url: https://chat.whatsapp.com/AbCdEfGhIjKlMnOpQrStUv
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau tidak berjalan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak berjalan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to get invite link
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to get invite link: info query returned status 403: forbidden'
   /sessions/{sessionId}/chats/read:
     post:
-      tags: [Chats]
-      summary: Tandai Pesan Sudah Dibaca (Centang Biru)
+      tags:
+        - Chats
+      operationId: markRead
+      summary: Tandai sudah dibaca
+      description: Untuk pesan grup, isi `sender` dengan pengirim pesan (`Info.Sender`).
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -815,26 +2523,101 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, messageId]
+              required:
+                - to
+                - messageId
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 messageId:
                   type: string
-                  description: ID pesan yang ingin ditandai sebagai sudah dibaca
+                sender:
+                  type: string
+                  description: JID pengirim, wajib untuk grup
+            examples:
+              private:
+                summary: Chat pribadi
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  messageId: 3EB0C767D26A1B2C3D4E
+              group:
+                summary: Pesan grup
+                value:
+                  to: 120363012345678901@g.us
+                  messageId: 3EB0C767D26A1B2C3D4E
+                  sender: 98765432101234@lid
       responses:
         '200':
-          description: Pesan berhasil ditandai sebagai sudah dibaca
-
+          description: Ditandai dibaca
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to mark as read
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to mark as read: websocket not connected'
   /sessions/{sessionId}/chats/presence:
     post:
-      tags: [Chats]
-      summary: Ubah Status Presence (Sedang Mengetik, Merekam, dll)
-      description: |
-        Menampilkan status "Sedang mengetik..." atau "Sedang merekam..." pada chat tujuan.
-        Status akan otomatis hilang setelah beberapa detik.
+      tags:
+        - Chats
+      operationId: updatePresence
+      summary: Tampilkan sedang mengetik/merekam
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -843,30 +2626,103 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, presence]
+              required:
+                - to
+                - presence
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
+                  $ref: '#/components/schemas/Jid'
                 presence:
                   type: string
-                  enum: [composing, recording, paused]
-                  description: |
-                    - `composing` = Sedang mengetik...
-                    - `recording` = Sedang merekam...
-                    - `paused` = Berhenti mengetik
+                  enum:
+                    - composing
+                    - recording
+                    - paused
+                  description: '`composing` mengetik, `recording` merekam suara, `paused` berhenti'
+            examples:
+              typing:
+                summary: Sedang mengetik
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  presence: composing
       responses:
         '200':
-          description: Presence berhasil diubah
-
-  # ──────────────────────────────────────────────
-  #  CALL ENDPOINTS (GOLANG SPECIFIC)
-  # ──────────────────────────────────────────────
+          description: Presence dikirim
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+                badPresence:
+                  summary: Nilai presence salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid presence state
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to update presence
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to update presence: websocket not connected'
   /sessions/{sessionId}/calls/reject:
     post:
-      tags: [Calls]
-      summary: Reject an Incoming Call
+      tags:
+        - Calls
+      operationId: rejectCall
+      summary: Tolak panggilan masuk
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -875,27 +2731,94 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, callId]
+              required:
+                - to
+                - callId
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
-                  description: "JID of the caller"
+                  $ref: '#/components/schemas/Jid'
                 callId:
                   type: string
-                  description: "ID of the call to reject"
+                  description: '`CallID` dari event `call.offer`'
+            examples:
+              default:
+                summary: Panggilan masuk
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  callId: A1B2C3D4E5F60718293A4B5C6D7E8F90
       responses:
         '200':
-          description: Call rejected
-
+          description: Panggilan ditolak
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to reject call
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to reject call: websocket not connected'
   /sessions/{sessionId}/calls/accept:
     post:
-      tags: [Calls]
-      summary: Accept an Incoming Call (WebRTC Initiation)
-      description: |
-        Send a raw accept node. This endpoint mimics the WebRTC accept behavior by triggering the accept event.
-        Requires external WebRTC logic if you want audio to flow.
+      tags:
+        - Calls
+      operationId: acceptCall
+      summary: Terima panggilan (eksperimental)
+      description: Hanya mengirim sinyal terima. Audio/video tidak mengalir, karena server tidak punya WebRTC.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -904,26 +2827,94 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to, callId]
+              required:
+                - to
+                - callId
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
-                  description: "JID of the caller"
+                  $ref: '#/components/schemas/Jid'
                 callId:
                   type: string
-                  description: "ID of the call to accept"
+                  description: '`CallID` dari event `call.offer`'
+            examples:
+              default:
+                summary: Panggilan masuk
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  callId: A1B2C3D4E5F60718293A4B5C6D7E8F90
       responses:
         '200':
-          description: Call accepted node sent
-
+          description: Sinyal terkirim
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to send accept call node
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to send accept call node: websocket not connected'
   /sessions/{sessionId}/calls/offer:
     post:
-      tags: [Calls]
-      summary: Offer / Initiate a New Call
-      description: |
-        Initiate a call towards a JID. This will make the target's phone ring.
+      tags:
+        - Calls
+      operationId: offerCall
+      summary: Mulai panggilan (eksperimental)
+      description: Hanya mengirim sinyal panggilan, tanpa audio/video. Dering di HP tujuan tidak dijamin.
       security:
         - SessionApiKey: []
+        - MasterApiKey: []
       parameters:
         - $ref: '#/components/parameters/SessionId'
       requestBody:
@@ -932,29 +2923,1068 @@ paths:
           application/json:
             schema:
               type: object
-              required: [to]
+              required:
+                - to
               properties:
                 to:
-                  $ref: '#/components/schemas/JID'
-                  description: "JID of the target"
+                  $ref: '#/components/schemas/Jid'
                 mediaType:
                   type: string
-                  enum: [audio, video]
+                  enum:
+                    - audio
+                    - video
                   default: audio
-                  description: "Type of call to initiate"
+            examples:
+              audio:
+                summary: Panggilan suara
+                value:
+                  to: 6281234567890@s.whatsapp.net
+                  mediaType: audio
       responses:
         '200':
-          description: Call offer initiated
+          description: Sinyal terkirim
           content:
             application/json:
               schema:
                 allOf:
                   - $ref: '#/components/schemas/SuccessResponse'
                   - type: object
+                    required:
+                      - data
                     properties:
                       data:
                         type: object
                         properties:
                           callId:
                             type: string
-                            description: "Generated Call ID for the initiated call"
+              example:
+                success: true
+                data:
+                  callId: a1b2c3d4e5f60718293a4b5c6d7e8f90
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau field wajib kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                invalidJid:
+                  summary: Format JID salah
+                  value:
+                    success: false
+                    error:
+                      message: Invalid JID
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                notLoggedIn:
+                  summary: Sesi ada, tetapi belum tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to send call offer node
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to send call offer node: websocket not connected'
+components:
+  securitySchemes:
+    MasterApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Master API Key dari `.env`
+    SessionApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Session API Key
+  parameters:
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      description: ID sesi
+      schema:
+        type: string
+      example: bot-admin-1
+    GroupJid:
+      name: jid
+      in: path
+      required: true
+      description: JID grup (`id@g.us`)
+      schema:
+        type: string
+      example: 120363012345678901@g.us
+    MessageId:
+      name: messageId
+      in: path
+      required: true
+      description: ID pesan
+      schema:
+        type: string
+      example: 3EB0C767D26A1B2C3D4E
+  responses:
+    UnauthorizedMaster:
+      description: Kunci API salah
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            invalidMasterKey:
+              summary: Master API Key salah atau kosong
+              value:
+                success: false
+                error:
+                  code: UNAUTHORIZED
+                  message: Invalid Master API Key
+    UnauthorizedSession:
+      description: Kunci API salah
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            invalidSessionKey:
+              summary: Kunci salah atau kosong
+              value:
+                success: false
+                error:
+                  code: UNAUTHORIZED
+                  message: Invalid Session API Key
+    UnauthorizedMasterOnSession:
+      description: Endpoint ini butuh Master API Key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            sessionKeyUsed:
+              summary: Memakai Session API Key
+              value:
+                success: false
+                error:
+                  code: UNAUTHORIZED
+                  message: Invalid Master API Key
+            invalidKey:
+              summary: Kunci salah atau kosong
+              value:
+                success: false
+                error:
+                  code: UNAUTHORIZED
+                  message: Invalid Session API Key
+  schemas:
+    SuccessResponse:
+      type: object
+      required:
+        - success
+      properties:
+        success:
+          type: boolean
+          enum:
+            - true
+        message:
+          type: string
+          description: Hanya ada di beberapa endpoint
+    ErrorResponse:
+      type: object
+      required:
+        - success
+        - error
+      properties:
+        success:
+          type: boolean
+          enum:
+            - false
+        error:
+          type: object
+          required:
+            - message
+          properties:
+            code:
+              type: string
+              enum:
+                - UNAUTHORIZED
+                - NOT_FOUND
+                - VALIDATION_ERROR
+                - ALREADY_EXISTS
+                - NOT_ACTIVE
+                - PAIRING_ERROR
+              description: Tidak selalu ada; pakai status HTTP sebagai acuan utama
+            message:
+              type: string
+    Jid:
+      type: string
+      description: 'Nomor: `628xxx@s.whatsapp.net` (atau `628xxx` saja). Grup: `id@g.us`.'
+      example: 6281234567890@s.whatsapp.net
+    SessionStatus:
+      type: string
+      enum:
+        - IDLE
+        - STARTING
+        - QR_PENDING
+        - CONNECTED
+        - DISCONNECTED
+        - LOGGED_OUT
+      description: |
+        - `IDLE` belum pernah disambungkan
+        - `STARTING` sedang menyambung
+        - `QR_PENDING` menunggu QR dipindai
+        - `CONNECTED` tersambung
+        - `DISCONNECTED` terputus
+        - `LOGGED_OUT` dikeluarkan dari HP
+    Runtime:
+      type: string
+      enum:
+        - socket
+        - pending
+        - stopped
+      description: '`socket` koneksi hidup, `pending` sedang menyambung, `stopped` tidak berjalan'
+    Session:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          $ref: '#/components/schemas/SessionStatus'
+        runtime:
+          $ref: '#/components/schemas/Runtime'
+        jid:
+          type: string
+          description: Kosong kalau belum tertaut
+        phone_number:
+          type: string
+          description: Kosong kalau belum tertaut
+        webhook_url:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    GroupInfo:
+      type: object
+      description: Field utama saja; respons asli memuat field lain seperti pada contoh.
+      additionalProperties: true
+      properties:
+        JID:
+          type: string
+        OwnerJID:
+          type: string
+        OwnerPN:
+          type: string
+          description: Nomor HP pemilik, kalau diketahui
+        Name:
+          type: string
+        Topic:
+          type: string
+          description: Deskripsi grup
+        IsLocked:
+          type: boolean
+          description: Hanya admin yang bisa mengubah info
+        IsAnnounce:
+          type: boolean
+          description: Hanya admin yang bisa mengirim pesan
+        GroupCreated:
+          type: string
+          format: date-time
+        ParticipantCount:
+          type: integer
+        Participants:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              JID:
+                type: string
+              PhoneNumber:
+                type: string
+              LID:
+                type: string
+              IsAdmin:
+                type: boolean
+              IsSuperAdmin:
+                type: boolean
+    MessageEvent:
+      type: object
+      description: Field utama saja; payload asli memuat field lain seperti pada contoh.
+      additionalProperties: true
+      required:
+        - Info
+      properties:
+        Info:
+          type: object
+          additionalProperties: true
+          properties:
+            Chat:
+              type: string
+              description: 'JID chat: nomor, atau grup (`@g.us`)'
+            Sender:
+              type: string
+              description: JID pengirim. Di grup bisa berupa `@lid`
+            IsFromMe:
+              type: boolean
+            IsGroup:
+              type: boolean
+            AddressingMode:
+              type: string
+              description: '`pn`, `lid`, atau kosong'
+            SenderAlt:
+              type: string
+              description: Alamat lain pengirim. Kalau `Sender` berupa `@lid`, nomor HP biasanya ada di sini
+            RecipientAlt:
+              type: string
+            ID:
+              type: string
+              description: ID pesan
+            Type:
+              type: string
+              description: Misalnya `text`, `media`, `reaction`, `poll`
+            PushName:
+              type: string
+              description: Nama profil pengirim
+            Timestamp:
+              type: string
+              format: date-time
+            MediaType:
+              type: string
+        Message:
+          type: object
+          description: Hanya jenis yang sesuai yang terisi. Bisa memuat jenis lain dari protokol WhatsApp.
+          nullable: true
+          additionalProperties: true
+          properties:
+            conversation:
+              type: string
+              description: Teks biasa
+            extendedTextMessage:
+              type: object
+              additionalProperties: true
+              properties:
+                text:
+                  type: string
+                contextInfo:
+                  type: object
+                  description: Berisi pesan yang dibalas
+                  additionalProperties: true
+            imageMessage:
+              type: object
+              additionalProperties: true
+            videoMessage:
+              type: object
+              additionalProperties: true
+            audioMessage:
+              type: object
+              additionalProperties: true
+            documentMessage:
+              type: object
+              additionalProperties: true
+            stickerMessage:
+              type: object
+              additionalProperties: true
+            locationMessage:
+              type: object
+              additionalProperties: true
+            reactionMessage:
+              type: object
+              additionalProperties: true
+        IsEdit:
+          type: boolean
+        IsViewOnce:
+          type: boolean
+        IsEphemeral:
+          type: boolean
+    ReceiptEvent:
+      type: object
+      additionalProperties: true
+      properties:
+        Chat:
+          type: string
+          description: 'JID chat: nomor, atau grup (`@g.us`)'
+        Sender:
+          type: string
+          description: JID pengirim. Di grup bisa berupa `@lid`
+        IsFromMe:
+          type: boolean
+        IsGroup:
+          type: boolean
+        AddressingMode:
+          type: string
+          description: '`pn`, `lid`, atau kosong'
+        SenderAlt:
+          type: string
+          description: Alamat lain pengirim. Kalau `Sender` berupa `@lid`, nomor HP biasanya ada di sini
+        RecipientAlt:
+          type: string
+        MessageIDs:
+          type: array
+          items:
+            type: string
+        Timestamp:
+          type: string
+          format: date-time
+        Type:
+          type: string
+        MessageSender:
+          type: string
+    PresenceEvent:
+      type: object
+      additionalProperties: true
+      properties:
+        Chat:
+          type: string
+          description: 'JID chat: nomor, atau grup (`@g.us`)'
+        Sender:
+          type: string
+          description: JID pengirim. Di grup bisa berupa `@lid`
+        IsFromMe:
+          type: boolean
+        IsGroup:
+          type: boolean
+        AddressingMode:
+          type: string
+          description: '`pn`, `lid`, atau kosong'
+        SenderAlt:
+          type: string
+          description: Alamat lain pengirim. Kalau `Sender` berupa `@lid`, nomor HP biasanya ada di sini
+        RecipientAlt:
+          type: string
+        State:
+          type: string
+          enum:
+            - composing
+            - paused
+        Media:
+          type: string
+          enum:
+            - ''
+            - audio
+          description: '`audio` berarti merekam suara'
+    CallOfferEvent:
+      type: object
+      additionalProperties: true
+      properties:
+        From:
+          type: string
+        CallCreator:
+          type: string
+        CallCreatorAlt:
+          type: string
+        CallID:
+          type: string
+        GroupJID:
+          type: string
+          description: Terisi untuk panggilan grup
+        Timestamp:
+          type: string
+          format: date-time
+        RemotePlatform:
+          type: string
+        RemoteVersion:
+          type: string
+        Data:
+          type: object
+          nullable: true
+          description: Data mentah panggilan
+          additionalProperties: true
+    ConnectionEvent:
+      type: object
+      required: [status, willReconnect, timestamp]
+      properties:
+        status:
+          type: string
+          enum: [CONNECTED, DISCONNECTED, LOGGED_OUT]
+        reason:
+          type: string
+          enum: [connection_lost, connect_failure, temporary_ban, stream_replaced, client_outdated, logged_out]
+          description: |
+            Tidak ada kalau `CONNECTED`.
+            - `connection_lost` jaringan putus lebih dari 30 detik
+            - `connect_failure` gagal tersambung atau ditolak WhatsApp
+            - `temporary_ban` nomor diblokir sementara; dicoba lagi setelah masa blokir selesai
+            - `stream_replaced` perangkat yang sama dipakai server lain; jalankan `restart` setelah server lain dimatikan
+            - `client_outdated` server ini harus diperbarui
+            - `logged_out` dikeluarkan dari HP; perlu pindai QR lagi
+        willReconnect:
+          type: boolean
+          description: '`false` berarti sesi tidak akan tersambung lagi sendiri'
+        timestamp:
+          type: string
+          format: date-time
+  callbacks:
+    messagesUpsert:
+      '{$request.body#/webhookUrl}':
+        post:
+          summary: Event messages.upsert
+          description: |
+            Pesan masuk, dari chat pribadi maupun grup. Pesan yang dikirim lewat HP pemilik nomor juga masuk dengan `Info.IsFromMe: true`; saring ini supaya bot tidak membalas dirinya sendiri.
+
+            Teks ada di `Message.conversation` **atau** `Message.extendedTextMessage.text`, jadi cek keduanya.
+          security: []
+          parameters:
+            - name: X-Session-Id
+              in: header
+              required: true
+              schema:
+                type: string
+              example: bot-admin-1
+            - name: X-Event-Type
+              in: header
+              required: true
+              schema:
+                type: string
+                enum:
+                  - messages.upsert
+              example: messages.upsert
+            - name: X-Event-Id
+              in: header
+              required: true
+              description: Sama untuk setiap kiriman ulang event ini
+              schema:
+                type: string
+              example: '1042'
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/MessageEvent'
+                examples:
+                  groupText:
+                    summary: Teks di grup
+                    value:
+                      Info:
+                        Chat: 120363012345678901@g.us
+                        Sender: 98765432101234@lid
+                        IsFromMe: false
+                        IsGroup: true
+                        AddressingMode: lid
+                        SenderAlt: 6281234567890@s.whatsapp.net
+                        RecipientAlt: ''
+                        BroadcastListOwner: ''
+                        BroadcastRecipients: null
+                        ID: 3EB0C767D26A1B2C3D4E
+                        ServerID: 0
+                        Type: text
+                        PushName: Budi
+                        Timestamp: '2026-12-22T10:15:30+07:00'
+                        Category: ''
+                        Multicast: false
+                        MediaType: ''
+                        Edit: ''
+                        MsgBotInfo:
+                          EditType: ''
+                          EditTargetID: ''
+                          EditSenderTimestampMS: '0001-01-01T00:00:00Z'
+                          ClientThreadID: ''
+                        MsgMetaInfo:
+                          TargetID: ''
+                          TargetSender: ''
+                          TargetChat: ''
+                          DeprecatedLIDSession: null
+                          ThreadMessageID: ''
+                          ThreadMessageSenderJID: ''
+                        IsNewsletterStatus: false
+                        VerifiedName: null
+                        DeviceSentMeta: null
+                      Message:
+                        conversation: Halo semua
+                      IsEphemeral: false
+                      IsViewOnce: false
+                      IsViewOnceV2: false
+                      IsViewOnceV2Extension: false
+                      IsDocumentWithCaption: false
+                      IsLottieSticker: false
+                      IsBotInvoke: false
+                      IsEdit: false
+                      SourceWebMsg: null
+                      UnavailableRequestID: ''
+                      RetryCount: 0
+                      NewsletterMeta: null
+                      RawMessage:
+                        conversation: Halo semua
+                  groupReply:
+                    summary: Balasan di grup
+                    value:
+                      Info:
+                        Chat: 120363012345678901@g.us
+                        Sender: 98765432101234@lid
+                        IsFromMe: false
+                        IsGroup: true
+                        AddressingMode: lid
+                        SenderAlt: 6281234567890@s.whatsapp.net
+                        RecipientAlt: ''
+                        BroadcastListOwner: ''
+                        BroadcastRecipients: null
+                        ID: 3EB0C767D26A1B2C3D4E
+                        ServerID: 0
+                        Type: text
+                        PushName: Budi
+                        Timestamp: '2026-12-22T10:15:30+07:00'
+                        Category: ''
+                        Multicast: false
+                        MediaType: ''
+                        Edit: ''
+                        MsgBotInfo:
+                          EditType: ''
+                          EditTargetID: ''
+                          EditSenderTimestampMS: '0001-01-01T00:00:00Z'
+                          ClientThreadID: ''
+                        MsgMetaInfo:
+                          TargetID: ''
+                          TargetSender: ''
+                          TargetChat: ''
+                          DeprecatedLIDSession: null
+                          ThreadMessageID: ''
+                          ThreadMessageSenderJID: ''
+                        IsNewsletterStatus: false
+                        VerifiedName: null
+                        DeviceSentMeta: null
+                      Message:
+                        extendedTextMessage:
+                          text: Setuju
+                          contextInfo:
+                            stanzaID: 3EB0AAAABBBBCCCC
+                            participant: 11223344556677@lid
+                            quotedMessage:
+                              conversation: Rapat jam 3?
+                      IsEphemeral: false
+                      IsViewOnce: false
+                      IsViewOnceV2: false
+                      IsViewOnceV2Extension: false
+                      IsDocumentWithCaption: false
+                      IsLottieSticker: false
+                      IsBotInvoke: false
+                      IsEdit: false
+                      SourceWebMsg: null
+                      UnavailableRequestID: ''
+                      RetryCount: 0
+                      NewsletterMeta: null
+                      RawMessage:
+                        extendedTextMessage:
+                          text: Setuju
+                          contextInfo:
+                            stanzaID: 3EB0AAAABBBBCCCC
+                            participant: 11223344556677@lid
+                            quotedMessage:
+                              conversation: Rapat jam 3?
+                  privateText:
+                    summary: Teks di chat pribadi
+                    value:
+                      Info:
+                        Chat: 6281234567890@s.whatsapp.net
+                        Sender: 6281234567890@s.whatsapp.net
+                        IsFromMe: false
+                        IsGroup: false
+                        AddressingMode: ''
+                        SenderAlt: ''
+                        RecipientAlt: ''
+                        BroadcastListOwner: ''
+                        BroadcastRecipients: null
+                        ID: 3EB0C767D26A1B2C3D4E
+                        ServerID: 0
+                        Type: text
+                        PushName: Budi
+                        Timestamp: '2026-12-22T10:15:30+07:00'
+                        Category: ''
+                        Multicast: false
+                        MediaType: ''
+                        Edit: ''
+                        MsgBotInfo:
+                          EditType: ''
+                          EditTargetID: ''
+                          EditSenderTimestampMS: '0001-01-01T00:00:00Z'
+                          ClientThreadID: ''
+                        MsgMetaInfo:
+                          TargetID: ''
+                          TargetSender: ''
+                          TargetChat: ''
+                          DeprecatedLIDSession: null
+                          ThreadMessageID: ''
+                          ThreadMessageSenderJID: ''
+                        IsNewsletterStatus: false
+                        VerifiedName: null
+                        DeviceSentMeta: null
+                      Message:
+                        conversation: Halo, mau tanya
+                      IsEphemeral: false
+                      IsViewOnce: false
+                      IsViewOnceV2: false
+                      IsViewOnceV2Extension: false
+                      IsDocumentWithCaption: false
+                      IsLottieSticker: false
+                      IsBotInvoke: false
+                      IsEdit: false
+                      SourceWebMsg: null
+                      UnavailableRequestID: ''
+                      RetryCount: 0
+                      NewsletterMeta: null
+                      RawMessage:
+                        conversation: Halo, mau tanya
+                  image:
+                    summary: Gambar (unduh lewat endpoint download)
+                    value:
+                      Info:
+                        Chat: 6281234567890@s.whatsapp.net
+                        Sender: 6281234567890@s.whatsapp.net
+                        IsFromMe: false
+                        IsGroup: false
+                        AddressingMode: ''
+                        SenderAlt: ''
+                        RecipientAlt: ''
+                        BroadcastListOwner: ''
+                        BroadcastRecipients: null
+                        ID: 3EB0C767D26A1B2C3D4E
+                        ServerID: 0
+                        Type: media
+                        PushName: Budi
+                        Timestamp: '2026-12-22T10:15:30+07:00'
+                        Category: ''
+                        Multicast: false
+                        MediaType: image
+                        Edit: ''
+                        MsgBotInfo:
+                          EditType: ''
+                          EditTargetID: ''
+                          EditSenderTimestampMS: '0001-01-01T00:00:00Z'
+                          ClientThreadID: ''
+                        MsgMetaInfo:
+                          TargetID: ''
+                          TargetSender: ''
+                          TargetChat: ''
+                          DeprecatedLIDSession: null
+                          ThreadMessageID: ''
+                          ThreadMessageSenderJID: ''
+                        IsNewsletterStatus: false
+                        VerifiedName: null
+                        DeviceSentMeta: null
+                      Message:
+                        imageMessage:
+                          URL: https://mmg.whatsapp.net/v/t62.7118-24/...
+                          mimetype: image/jpeg
+                          caption: Foto barang
+                          fileLength: 48213
+                          height: 1280
+                          width: 960
+                          mediaKey: q1w2e3r4...
+                          directPath: /v/t62.7118-24/...
+                      IsEphemeral: false
+                      IsViewOnce: false
+                      IsViewOnceV2: false
+                      IsViewOnceV2Extension: false
+                      IsDocumentWithCaption: false
+                      IsLottieSticker: false
+                      IsBotInvoke: false
+                      IsEdit: false
+                      SourceWebMsg: null
+                      UnavailableRequestID: ''
+                      RetryCount: 0
+                      NewsletterMeta: null
+                      RawMessage:
+                        imageMessage:
+                          URL: https://mmg.whatsapp.net/v/t62.7118-24/...
+                          mimetype: image/jpeg
+                          caption: Foto barang
+                          fileLength: 48213
+                          height: 1280
+                          width: 960
+                          mediaKey: q1w2e3r4...
+                          directPath: /v/t62.7118-24/...
+          responses:
+            2XX:
+              description: Diterima. Status lain atau lebih dari 15 detik dianggap gagal.
+    messageReceiptUpdate:
+      '{$request.body#/webhookUrl}':
+        post:
+          summary: Event message-receipt.update
+          description: Status pesan. `Type` kosong berarti terkirim (centang dua), `read` dibaca, `played` media diputar.
+          security: []
+          parameters:
+            - name: X-Session-Id
+              in: header
+              required: true
+              schema:
+                type: string
+              example: bot-admin-1
+            - name: X-Event-Type
+              in: header
+              required: true
+              schema:
+                type: string
+                enum:
+                  - message-receipt.update
+              example: message-receipt.update
+            - name: X-Event-Id
+              in: header
+              required: true
+              description: Sama untuk setiap kiriman ulang event ini
+              schema:
+                type: string
+              example: '1042'
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/ReceiptEvent'
+                examples:
+                  read:
+                    summary: Dibaca
+                    value:
+                      Chat: 6281234567890@s.whatsapp.net
+                      Sender: 6281234567890@s.whatsapp.net
+                      IsFromMe: false
+                      IsGroup: false
+                      AddressingMode: ''
+                      SenderAlt: ''
+                      RecipientAlt: ''
+                      BroadcastListOwner: ''
+                      BroadcastRecipients: null
+                      MessageIDs:
+                        - 3EB0C767D26A1B2C3D4E
+                      Timestamp: '2026-12-22T10:15:30+07:00'
+                      Type: read
+                      MessageSender: ''
+                  delivered:
+                    summary: Terkirim ke HP tujuan
+                    value:
+                      Chat: 6281234567890@s.whatsapp.net
+                      Sender: 6281234567890@s.whatsapp.net
+                      IsFromMe: false
+                      IsGroup: false
+                      AddressingMode: ''
+                      SenderAlt: ''
+                      RecipientAlt: ''
+                      BroadcastListOwner: ''
+                      BroadcastRecipients: null
+                      MessageIDs:
+                        - 3EB0C767D26A1B2C3D4E
+                      Timestamp: '2026-12-22T10:15:30+07:00'
+                      Type: ''
+                      MessageSender: ''
+          responses:
+            2XX:
+              description: Diterima. Status lain atau lebih dari 15 detik dianggap gagal.
+    presenceUpdate:
+      '{$request.body#/webhookUrl}':
+        post:
+          summary: Event presence.update
+          description: Lawan bicara mengetik atau merekam. Event ini tidak dicoba ulang dan tidak dicatat di log.
+          security: []
+          parameters:
+            - name: X-Session-Id
+              in: header
+              required: true
+              schema:
+                type: string
+              example: bot-admin-1
+            - name: X-Event-Type
+              in: header
+              required: true
+              schema:
+                type: string
+                enum:
+                  - presence.update
+              example: presence.update
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/PresenceEvent'
+                examples:
+                  typing:
+                    summary: Mengetik
+                    value:
+                      Chat: 6281234567890@s.whatsapp.net
+                      Sender: 6281234567890@s.whatsapp.net
+                      IsFromMe: false
+                      IsGroup: false
+                      AddressingMode: ''
+                      SenderAlt: ''
+                      RecipientAlt: ''
+                      BroadcastListOwner: ''
+                      BroadcastRecipients: null
+                      State: composing
+                      Media: ''
+                  recording:
+                    summary: Merekam suara
+                    value:
+                      Chat: 6281234567890@s.whatsapp.net
+                      Sender: 6281234567890@s.whatsapp.net
+                      IsFromMe: false
+                      IsGroup: false
+                      AddressingMode: ''
+                      SenderAlt: ''
+                      RecipientAlt: ''
+                      BroadcastListOwner: ''
+                      BroadcastRecipients: null
+                      State: composing
+                      Media: audio
+                  paused:
+                    summary: Berhenti
+                    value:
+                      Chat: 6281234567890@s.whatsapp.net
+                      Sender: 6281234567890@s.whatsapp.net
+                      IsFromMe: false
+                      IsGroup: false
+                      AddressingMode: ''
+                      SenderAlt: ''
+                      RecipientAlt: ''
+                      BroadcastListOwner: ''
+                      BroadcastRecipients: null
+                      State: paused
+                      Media: ''
+          responses:
+            2XX:
+              description: Diterima. Status lain atau lebih dari 15 detik dianggap gagal.
+    connectionUpdate:
+      '{$request.body#/webhookUrl}':
+        post:
+          summary: Event connection.update
+          description: Status koneksi nomor ke WhatsApp berubah.
+          security: []
+          parameters:
+            - name: X-Session-Id
+              in: header
+              required: true
+              schema:
+                type: string
+              example: bot-admin-1
+            - name: X-Event-Type
+              in: header
+              required: true
+              schema:
+                type: string
+                enum:
+                  - connection.update
+              example: connection.update
+            - name: X-Event-Id
+              in: header
+              required: true
+              description: Sama untuk setiap kiriman ulang event ini
+              schema:
+                type: string
+              example: '1042'
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/ConnectionEvent'
+                examples:
+                  connected:
+                    summary: Tersambung
+                    value:
+                      status: CONNECTED
+                      willReconnect: false
+                      timestamp: '2026-12-22T10:15:30+07:00'
+                  lost:
+                    summary: Jaringan putus
+                    value:
+                      status: DISCONNECTED
+                      reason: connection_lost
+                      willReconnect: true
+                      timestamp: '2026-12-22T10:15:30+07:00'
+                  loggedOut:
+                    summary: Dikeluarkan dari HP
+                    value:
+                      status: LOGGED_OUT
+                      reason: logged_out
+                      willReconnect: false
+                      timestamp: '2026-12-22T10:15:30+07:00'
+          responses:
+            2XX:
+              description: Diterima. Status lain atau lebih dari 15 detik dianggap gagal.
+    callOffer:
+      '{$request.body#/webhookUrl}':
+        post:
+          summary: Event call.offer
+          description: Panggilan masuk. Pakai `CallCreator` sebagai `to` dan `CallID` sebagai `callId` untuk menolaknya.
+          security: []
+          parameters:
+            - name: X-Session-Id
+              in: header
+              required: true
+              schema:
+                type: string
+              example: bot-admin-1
+            - name: X-Event-Type
+              in: header
+              required: true
+              schema:
+                type: string
+                enum:
+                  - call.offer
+              example: call.offer
+            - name: X-Event-Id
+              in: header
+              required: true
+              description: Sama untuk setiap kiriman ulang event ini
+              schema:
+                type: string
+              example: '1042'
+          requestBody:
+            required: true
+            content:
+              application/json:
+                schema:
+                  $ref: '#/components/schemas/CallOfferEvent'
+                examples:
+                  incoming:
+                    summary: Panggilan suara masuk
+                    value:
+                      From: 6281234567890@s.whatsapp.net
+                      Timestamp: '2026-12-22T10:15:30+07:00'
+                      CallCreator: 6281234567890@s.whatsapp.net
+                      CallCreatorAlt: ''
+                      CallID: A1B2C3D4E5F60718293A4B5C6D7E8F90
+                      GroupJID: ''
+                      RemotePlatform: android
+                      RemoteVersion: 2.26.1
+                      Data:
+                        Tag: offer
+                        Attrs:
+                          call-creator: 6281234567890@s.whatsapp.net
+                          call-id: A1B2C3D4E5F60718293A4B5C6D7E8F90
+                        Content:
+                          - Tag: audio
+                            Attrs:
+                              enc: opus
+                              rate: '16000'
+                            Content: null
+          responses:
+            2XX:
+              description: Diterima. Status lain atau lebih dari 15 detik dianggap gagal.
