@@ -32,6 +32,12 @@ func SetupRoutes(app *fiber.App) {
 	sessionID.Post("/messages/revoke", handlers.RevokeMessage)
 	sessionID.Get("/messages/:messageId/download", handlers.DownloadMedia)
 
+	// Paced sending
+	sessionID.Post("/queue", handlers.QueueMessages)
+	sessionID.Get("/queue", handlers.ListQueue)
+	sessionID.Get("/queue/:batchId", handlers.GetQueueBatch)
+	sessionID.Delete("/queue/:batchId", handlers.CancelQueueBatch)
+
 	// Groups
 	groups := sessionID.Group("/groups")
 	groups.Get("/", handlers.ListGroups)

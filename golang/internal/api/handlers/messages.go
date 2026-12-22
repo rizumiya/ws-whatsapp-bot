@@ -56,8 +56,8 @@ var mediaHTTPClient = &http.Client{
 }
 
 // sendAndLog sends a message and records it in message_logs.
-func sendAndLog(session *whatsapp.ClientSession, sessionID string, to types.JID, msg *waProto.Message) (whatsmeow.SendResponse, error) {
-	resp, err := session.Client.SendMessage(context.Background(), to, msg)
+func sendAndLog(session *whatsapp.ClientSession, sessionID string, to types.JID, msg *waProto.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	resp, err := session.Client.SendMessage(context.Background(), to, msg, extra...)
 	if err == nil && resp.ID != "" {
 		database.LogMessage(sessionID, resp.ID, to.String(), true, "SENT")
 	}
@@ -251,8 +251,7 @@ func SendMedia(c *fiber.Ctx) error {
 	if err := c.BodyParser(&req); err != nil || req.To == "" || req.Type == "" {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
 	}
-	waMediaType, ok := mediaTypes[req.Type]
-	if !ok {
+	if _, ok := mediaTypes[req.Type]; !ok {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "type must be image, video, audio, document or sticker"}})
 	}
 
@@ -266,7 +265,34 @@ func SendMedia(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": err.Error()}})
 	}
 
+	msg, mediaErr := buildMediaMessage(session.Client, &req, ctxInfo)
+	if mediaErr != nil {
+		return c.Status(mediaErr.status).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": mediaErr.message}})
+	}
+
+	resp, err := sendAndLog(session, sessionID, jid, msg)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send media: %v", err)}})
+	}
+
+	return c.JSON(fiber.Map{
+		"success": true,
+		"data": fiber.Map{
+			"messageId": resp.ID,
+		},
+	})
+}
+
+type mediaError struct {
+	status  int
+	message string
+}
+
+// buildMediaMessage fetches or decodes the file, uploads it to WhatsApp and wraps it in a
+// message. req.Type must be a key of mediaTypes.
+func buildMediaMessage(client *whatsmeow.Client, req *MediaMsgReq, ctxInfo *waProto.ContextInfo) (*waProto.Message, *mediaError) {
 	var mediaData []byte
+	var err error
 	if req.Base64 != "" {
 		b64 := req.Base64
 		// strip data:image/png;base64, prefix if present
@@ -276,48 +302,48 @@ func SendMedia(c *fiber.Ctx) error {
 		}
 		mediaData, err = base64.StdEncoding.DecodeString(b64)
 		if err != nil {
-			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid base64 string"}})
+			return nil, &mediaError{400, "Invalid base64 string"}
 		}
 	} else if req.URL != "" {
 		safeURL, urlErr := validateExternalMediaURL(req.URL)
 		if urlErr != nil {
-			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": urlErr.Error()}})
+			return nil, &mediaError{400, urlErr.Error()}
 		}
 		resp, err := mediaHTTPClient.Get(safeURL)
 		if err != nil || resp.StatusCode != 200 {
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
-			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to fetch media from URL"}})
+			return nil, &mediaError{400, "Failed to fetch media from URL"}
 		}
 		defer resp.Body.Close()
 
 		if resp.ContentLength > maxRemoteMediaBytes {
-			return c.Status(413).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Remote media exceeds 20 MB limit"}})
+			return nil, &mediaError{413, "Remote media exceeds 20 MB limit"}
 		}
 
 		limitedReader := io.LimitReader(resp.Body, maxRemoteMediaBytes+1)
 		mediaData, err = io.ReadAll(limitedReader)
 		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to read media body"}})
+			return nil, &mediaError{500, "Failed to read media body"}
 		}
 		if len(mediaData) > maxRemoteMediaBytes {
-			return c.Status(413).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Remote media exceeds 20 MB limit"}})
+			return nil, &mediaError{413, "Remote media exceeds 20 MB limit"}
 		}
 		if req.Mimetype == "" {
 			req.Mimetype = resp.Header.Get("Content-Type")
 		}
 	} else {
-		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Must provide url or base64"}})
+		return nil, &mediaError{400, "Must provide url or base64"}
 	}
 
 	if req.Mimetype == "" {
 		req.Mimetype = http.DetectContentType(mediaData)
 	}
 
-	uploaded, err := session.Client.Upload(context.Background(), mediaData, waMediaType)
+	uploaded, err := client.Upload(context.Background(), mediaData, mediaTypes[req.Type])
 	if err != nil {
-		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to upload media: %v", err)}})
+		return nil, &mediaError{500, fmt.Sprintf("Failed to upload media: %v", err)}
 	}
 
 	msg := &waProto.Message{}
@@ -384,18 +410,7 @@ func SendMedia(c *fiber.Ctx) error {
 			ContextInfo:   ctxInfo,
 		}
 	}
-
-	resp, err := sendAndLog(session, sessionID, jid, msg)
-	if err != nil {
-		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send media: %v", err)}})
-	}
-
-	return c.JSON(fiber.Map{
-		"success": true,
-		"data": fiber.Map{
-			"messageId": resp.ID,
-		},
-	})
+	return msg, nil
 }
 
 type LocationMsgReq struct {

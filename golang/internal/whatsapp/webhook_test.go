@@ -147,6 +147,76 @@ func TestWebhookQueue(t *testing.T) {
 		if ev, _ := database.ClaimWebhooks("queue-test", 5, time.Second); len(ev) != 1 || ev[0].Attempts != 2 {
 			t.Errorf("claim after lease: %+v", ev)
 		}
+		testSendQueueSQL(t)
+	}
+}
+
+// testSendQueueSQL checks the send queue statements; it needs PostgreSQL and the session
+// created by TestWebhookQueue.
+func testSendQueueSQL(t *testing.T) {
+	const session = "queue-test"
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch := func(id string, n int) {
+		var ms []database.QueuedMessage
+		for i := range n {
+			ms = append(ms, database.QueuedMessage{MessageID: fmt.Sprint(id, i), Recipient: "1@g.us", Payload: []byte(`{"text":"a\\u0000,\"{}' 😀"}`)})
+		}
+		must(database.EnqueueMessages(session, id, ms))
+	}
+	q := database.SendQueue{}
+	batch("b1", 4)
+	batch("b2", 2)
+	if ids, err := q.PendingSessions(); err != nil || len(ids) != 1 {
+		t.Fatalf("pending sessions: %v %v", ids, err)
+	}
+	for i, status := range []string{"SENT", "FAILED", "SENDING"} {
+		m, err := q.Claim(session)
+		must(err)
+		if m == nil || m.MessageID != fmt.Sprint("b1", i) || !strings.Contains(string(m.Payload), "😀") {
+			t.Fatalf("claim %d: %+v", i, m)
+		}
+		if status != "SENDING" {
+			must(q.SetStatus(m.ID, status, "note"))
+		}
+	}
+	must(q.Recover())
+	if n, err := database.CancelBatch(session, "b1"); err != nil || n != 1 {
+		t.Errorf("cancel: %d %v", n, err)
+	}
+	if n, err := database.CountPendingMessages(session); err != nil || n != 2 {
+		t.Errorf("pending: %d %v", n, err)
+	}
+	all, err := database.ListSendBatches(session, "")
+	must(err)
+	if len(all) != 2 || all[0].BatchID != "b2" || all[0].Pending != 2 {
+		t.Errorf("batches: %+v", all)
+	}
+	one, err := database.ListSendBatches(session, "b1")
+	must(err)
+	if len(one) != 1 || one[0].Total != 4 || one[0].Sent != 1 || one[0].Failed != 2 || one[0].Cancelled != 1 || one[0].Pending != 0 {
+		t.Errorf("batch b1: %+v", one)
+	}
+	msgs, err := database.ListBatchMessages(session, "b1")
+	must(err)
+	if len(msgs) != 4 || msgs[1].Status != "FAILED" || msgs[1].Error != "note" || !strings.Contains(msgs[2].Error, "may have been delivered") {
+		t.Errorf("messages: %+v", msgs)
+	}
+	if none, err := database.ListSendBatches(session, "nope"); err != nil || len(none) != 0 {
+		t.Errorf("unknown batch: %v %v", none, err)
+	}
+	// Old messages expire instead of being sent late.
+	_, err = database.DB.Exec(`UPDATE send_queue SET created_at = NOW() - INTERVAL '3 days' WHERE message_id = 'b20'`)
+	must(err)
+	if m, err := q.Claim(session); err != nil || m == nil || m.MessageID != "b21" {
+		t.Errorf("claim after expiry: %+v %v", m, err)
+	}
+	if m, err := q.Claim(session); err != nil || m != nil {
+		t.Errorf("claim from an empty queue: %+v %v", m, err)
 	}
 }
 

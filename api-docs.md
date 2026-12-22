@@ -141,11 +141,18 @@ Selain fungsi dasar di atas, API ini mendukung fitur interaktif layaknya Anda me
    `POST /api/v1/sessions/:sessionId/contacts/check`
    Body: `{ "phones": ["6281234567890"] }`, paling banyak 50 nomor per permintaan. Jangan mengecek banyak nomor sekaligus karena berisiko diblokir WhatsApp.
 
+9. **Kirim Banyak Pesan dengan Jeda**
+   `POST /api/v1/sessions/:sessionId/queue`
+   Body: `{ "messages": [ { "to": "6281234567890@s.whatsapp.net", "text": "Halo" } ] }`, paling banyak 1000 pesan per permintaan. Untuk media, ganti `text` dengan `type`, `url`, dan `caption`.
+   Pesan dikirim satu per satu dengan jeda acak 5–15 detik (atur lewat `SEND_DELAY_MIN` dan `SEND_DELAY_MAX`). Responsnya berisi `batchId`.
+   - Lihat status: `GET /api/v1/sessions/:sessionId/queue/:batchId`
+   - Batalkan sisanya: `DELETE /api/v1/sessions/:sessionId/queue/:batchId`
+
 ### Webhook di versi Go
 - Event yang gagal dikirim disimpan di database dan dicoba lagi sampai 24 jam, juga setelah server di-restart. Pakai header `X-Event-Id` untuk mengabaikan kiriman ganda.
 - Event `connection.update` dikirim saat nomor terputus, diblokir sementara, dikeluarkan, atau tersambung lagi. Contoh: `{ "status": "DISCONNECTED", "reason": "connection_lost", "willReconnect": true, "timestamp": "..." }`.
 
-> Nomor 5 sampai 8 hanya ada di versi Go. Bentuk payload webhook, contoh respons, dan daftar error lengkap ada di `golang/openapi.yaml`.
+> Nomor 5 sampai 9 hanya ada di versi Go. Bentuk payload webhook, contoh respons, dan daftar error lengkap ada di `golang/openapi.yaml`.
 
 > [!TIP]
 > File spesifikasi OpenAPI utuh (`openapi.yaml`) sudah saya buatkan di dalam direktori project Anda. Anda bisa mengunggah file tersebut ke **Postman** atau **Swagger Editor** (editor.swagger.io) untuk melihat seluruh API secara visual dan interaktif!
