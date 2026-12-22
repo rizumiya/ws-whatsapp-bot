@@ -93,7 +93,7 @@ func InitDB(cfg *config.Config) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_message_logs_lookup ON message_logs(session_id, message_id);
 	`
-	if _, err = DB.Exec(logTables + webhookQueueSchema); err != nil {
+	if _, err = DB.Exec(logTables + webhookQueueSchema + sendQueueSchema); err != nil {
 		log.Fatalf("Failed to create log tables: %v", err)
 	}
 
@@ -168,6 +168,7 @@ func UpdateMessageStatus(sessionID, messageID, status string) {
 func PruneOldLogs() {
 	_, _ = DB.Exec(`DELETE FROM webhook_logs WHERE created_at < NOW() - INTERVAL '7 days'`)
 	_, _ = DB.Exec(`DELETE FROM message_logs WHERE created_at < NOW() - INTERVAL '7 days'`)
+	_, _ = DB.Exec(`DELETE FROM send_queue WHERE updated_at < NOW() - INTERVAL '7 days'`)
 }
 
 func SaveSessionData(sessionID, apiKey, webhookURL, status string) error {

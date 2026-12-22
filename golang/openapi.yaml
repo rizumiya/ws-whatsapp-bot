@@ -49,6 +49,8 @@ tags:
     description: Kelola sesi, kunci API, dan webhook
   - name: Messaging
     description: Kirim pesan dan unduh media
+  - name: Queue
+    description: Kirim banyak pesan dengan jeda
   - name: Groups
     description: Kelola grup
   - name: Contacts
@@ -1632,6 +1634,436 @@ paths:
                     success: false
                     error:
                       message: 'Failed to download media: download failed with status code 410'
+  /sessions/{sessionId}/queue:
+    post:
+      tags:
+        - Queue
+      operationId: queueMessages
+      summary: Kirim banyak pesan dengan jeda
+      description: |
+        Pesan disimpan lalu dikirim satu per satu sesuai urutan, dengan jeda acak antar pesan (default 5–15 detik, atur lewat `SEND_DELAY_MIN` dan `SEND_DELAY_MAX`). Jeda mengurangi risiko nomor diblokir, tetapi tidak menghilangkannya.
+
+        - Antrean tetap ada saat server di-restart, dan menunggu kalau sesi terputus.
+        - Pesan yang belum terkirim dalam 48 jam dibatalkan dengan status `FAILED`.
+        - Pesan yang gagal tidak dicoba lagi, supaya penerima tidak mendapat pesan ganda.
+        - Pesan lewat endpoint `/messages/*` tetap langsung dikirim, tanpa antrean ini.
+        - Jangan mengulang permintaan yang sudah dijawab 202, karena pesannya akan masuk antrean dua kali.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - messages
+              properties:
+                messages:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  items:
+                    $ref: '#/components/schemas/QueueItem'
+            examples:
+              text:
+                summary: Teks ke dua nomor
+                value:
+                  messages:
+                    - to: 6281234567890@s.whatsapp.net
+                      text: Halo Budi, pesanan Anda siap.
+                    - to: 6289876543210@s.whatsapp.net
+                      text: Halo Sari, pesanan Anda siap.
+              media:
+                summary: Gambar dari URL
+                value:
+                  messages:
+                    - to: 120363012345678901@g.us
+                      type: image
+                      url: https://example.com/promo.jpg
+                      caption: Promo minggu ini
+      responses:
+        '202':
+          description: Masuk antrean
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        required:
+                          - batchId
+                          - total
+                          - estimatedSeconds
+                          - messages
+                        properties:
+                          batchId:
+                            type: string
+                          total:
+                            type: integer
+                          estimatedSeconds:
+                            type: integer
+                            description: Perkiraan sampai pesan terakhir terkirim, termasuk antrean yang sudah ada
+                          messages:
+                            type: array
+                            items:
+                              type: object
+                              required:
+                                - to
+                                - messageId
+                              properties:
+                                to:
+                                  type: string
+                                messageId:
+                                  type: string
+                                  description: ID pesan di WhatsApp; cocokkan dengan event `message-receipt.update`
+              example:
+                success: true
+                data:
+                  batchId: 9f2c4e1ab07d5836
+                  total: 1
+                  estimatedSeconds: 10
+                  messages:
+                    - to: 6281234567890@s.whatsapp.net
+                      messageId: 3EB0A1B2C3D4E5F60718
+        '400':
+          description: Permintaan tidak valid. Tidak ada pesan yang masuk antrean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau messages kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                tooMany:
+                  summary: Lebih dari 1000 pesan
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: At most 1000 messages per request
+                badMessage:
+                  summary: Salah satu pesan salah
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: 'Message at index 0: needs text, or type and url'
+                badType:
+                  summary: Tipe media tidak dikenal
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: 'Message at index 2: type must be image, video, audio, document or sticker'
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum ditautkan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi tidak berjalan atau belum ditautkan
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '429':
+          description: Antrean penuh (5000 pesan menunggu)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                full:
+                  summary: Antrean penuh
+                  value:
+                    success: false
+                    error:
+                      code: QUEUE_FULL
+                      message: Queue is full, 4800 of 5000 messages are still waiting
+        '500':
+          description: Kesalahan server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to queue messages
+                  value:
+                    success: false
+                    error:
+                      message: Failed to queue messages
+    get:
+      tags:
+        - Queue
+      operationId: listQueue
+      summary: Daftar batch
+      description: Paling banyak 100 batch terbaru. Data dihapus 7 hari setelah perubahan terakhir.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Daftar batch, terbaru lebih dulu
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/SendBatch'
+              example:
+                success: true
+                data:
+                  - batchId: 9f2c4e1ab07d5836
+                    createdAt: '2026-12-22T10:15:30+07:00'
+                    total: 3
+                    pending: 1
+                    sent: 1
+                    failed: 1
+                    cancelled: 0
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+        '500':
+          description: Kesalahan server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to read queue
+                  value:
+                    success: false
+                    error:
+                      message: Failed to read queue
+  /sessions/{sessionId}/queue/{batchId}:
+    get:
+      tags:
+        - Queue
+      operationId: getQueueBatch
+      summary: Status satu batch
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+          example: 9f2c4e1ab07d5836
+      responses:
+        '200':
+          description: Ringkasan dan status tiap pesan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: '#/components/schemas/SendBatch'
+                          - type: object
+                            required:
+                              - messages
+                            properties:
+                              messages:
+                                type: array
+                                items:
+                                  $ref: '#/components/schemas/SendBatchMessage'
+              example:
+                success: true
+                data:
+                  batchId: 9f2c4e1ab07d5836
+                  createdAt: '2026-12-22T10:15:30+07:00'
+                  total: 3
+                  pending: 1
+                  sent: 1
+                  failed: 1
+                  cancelled: 0
+                  messages:
+                    - to: 6281234567890@s.whatsapp.net
+                      messageId: 3EB0A1B2C3D4E5F60718
+                      status: SENT
+                      updatedAt: '2026-12-22T10:15:32+07:00'
+                    - to: 6289876543210@s.whatsapp.net
+                      messageId: 3EB0A1B2C3D4E5F60719
+                      status: FAILED
+                      error: Failed to fetch media from URL
+                      updatedAt: '2026-12-22T10:15:44+07:00'
+                    - to: 120363012345678901@g.us
+                      messageId: 3EB0A1B2C3D4E5F6071A
+                      status: PENDING
+                      updatedAt: '2026-12-22T10:15:30+07:00'
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi atau batch tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                batchNotFound:
+                  summary: batchId tidak ada atau sudah dihapus
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Batch not found
+        '500':
+          description: Kesalahan server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to read queue
+                  value:
+                    success: false
+                    error:
+                      message: Failed to read queue
+    delete:
+      tags:
+        - Queue
+      operationId: cancelQueueBatch
+      summary: Batalkan sisa batch
+      description: Membatalkan pesan yang belum dikirim. Pesan yang sudah atau sedang dikirim tidak ditarik.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+          example: 9f2c4e1ab07d5836
+      responses:
+        '200':
+          description: Dibatalkan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required:
+                      - data
+                    properties:
+                      data:
+                        type: object
+                        required:
+                          - batchId
+                          - cancelled
+                        properties:
+                          batchId:
+                            type: string
+                          cancelled:
+                            type: integer
+                            description: Jumlah pesan yang dibatalkan; 0 kalau semuanya sudah dikirim
+              example:
+                success: true
+                data:
+                  batchId: 9f2c4e1ab07d5836
+                  cancelled: 1
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi atau batch tidak ditemukan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                batchNotFound:
+                  summary: batchId tidak ada atau sudah dihapus
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Batch not found
+        '500':
+          description: Kesalahan server
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to cancel batch
+                  value:
+                    success: false
+                    error:
+                      message: Failed to cancel batch
   /sessions/{sessionId}/groups:
     get:
       tags:
@@ -3350,6 +3782,7 @@ components:
                 - ALREADY_EXISTS
                 - NOT_ACTIVE
                 - PAIRING_ERROR
+                - QUEUE_FULL
               description: Tidak selalu ada; pakai status HTTP sebagai acuan utama
             message:
               type: string
@@ -3402,6 +3835,91 @@ components:
           type: string
           format: date-time
         updated_at:
+          type: string
+          format: date-time
+    QueueItem:
+      type: object
+      description: Pesan teks (`text`) atau media (`type` dan `url`). Base64 dan kutipan tidak didukung di antrean.
+      required:
+        - to
+      properties:
+        to:
+          $ref: '#/components/schemas/Jid'
+        text:
+          type: string
+        type:
+          type: string
+          enum:
+            - image
+            - video
+            - audio
+            - document
+            - sticker
+        url:
+          type: string
+          format: uri
+          description: URL publik file, maksimal 20 MB. File diambil saat gilirannya dikirim, jadi harus tetap tersedia
+        caption:
+          type: string
+        fileName:
+          type: string
+        mimetype:
+          type: string
+        ptt:
+          type: boolean
+          description: Kirim audio sebagai pesan suara
+    SendBatch:
+      type: object
+      required:
+        - batchId
+        - createdAt
+        - total
+        - pending
+        - sent
+        - failed
+        - cancelled
+      properties:
+        batchId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        total:
+          type: integer
+        pending:
+          type: integer
+          description: Belum dikirim, termasuk yang sedang dikirim
+        sent:
+          type: integer
+        failed:
+          type: integer
+        cancelled:
+          type: integer
+    SendBatchMessage:
+      type: object
+      required:
+        - to
+        - messageId
+        - status
+        - updatedAt
+      properties:
+        to:
+          type: string
+        messageId:
+          type: string
+        status:
+          type: string
+          enum:
+            - PENDING
+            - SENDING
+            - SENT
+            - FAILED
+            - CANCELLED
+          description: '`SENT` berarti diterima server WhatsApp, belum tentu sampai di HP penerima'
+        error:
+          type: string
+          description: Hanya ada kalau gagal
+        updatedAt:
           type: string
           format: date-time
     GroupSummary:

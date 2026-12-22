@@ -19,6 +19,8 @@ type Config struct {
 	DBName         string
 	MediaBodyLimit string
 	DeviceName     string
+	SendDelayMin   int // seconds between queued messages
+	SendDelayMax   int
 }
 
 func LoadConfig() *Config {
@@ -43,6 +45,8 @@ func LoadConfig() *Config {
 		DBName:         getEnv("DB_NAME", "whatsapp_bot"),
 		MediaBodyLimit: getEnv("MEDIA_BODY_LIMIT", "25mb"),
 		DeviceName:     strings.TrimSpace(getEnv("DEVICE_NAME", "rizumiya")),
+		SendDelayMin:   parseSeconds(getEnv("SEND_DELAY_MIN", ""), 5),
+		SendDelayMax:   parseSeconds(getEnv("SEND_DELAY_MAX", ""), 15),
 	}
 }
 
@@ -51,6 +55,15 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// parseSeconds refuses 0 because sending without a pause defeats the queue.
+func parseSeconds(v string, fallback int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 1 {
+		return fallback
+	}
+	return n
 }
 
 // ParseSize parses values such as "25mb", "512kb" or "1gb" into bytes.

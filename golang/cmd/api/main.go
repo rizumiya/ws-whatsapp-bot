@@ -11,6 +11,7 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 	"golang-whatsapp-bot/config"
+	"golang-whatsapp-bot/internal/api/handlers"
 	"golang-whatsapp-bot/internal/api/routes"
 	"golang-whatsapp-bot/internal/database"
 	"golang-whatsapp-bot/internal/whatsapp"
@@ -26,6 +27,9 @@ func main() {
 
 	// Restore sessions from DB
 	whatsapp.RestoreSessions()
+
+	sendWorker := handlers.NewSendWorker(cfg.SendDelayMin, cfg.SendDelayMax)
+	sendWorker.Start()
 
 	app := fiber.New(fiber.Config{
 		BodyLimit: config.ParseSize(cfg.MediaBodyLimit, 25*1024*1024),
@@ -66,6 +70,7 @@ func main() {
 
 	// Listen returns as soon as a shutdown starts, so wait for running requests first.
 	<-drained
+	sendWorker.Stop(3 * time.Second)
 	// The database closes last because
 	// events may still be queued until every client is disconnected.
 	whatsapp.Manager.DisconnectAll()
