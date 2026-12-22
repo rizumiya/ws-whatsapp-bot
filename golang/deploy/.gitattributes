@@ -1,0 +1,2 @@
+# Dijalankan di Linux, jadi harus tetap LF walaupun di-checkout di Windows.
+* text eol=lf
