@@ -34,6 +34,7 @@ func SetupRoutes(app *fiber.App) {
 
 	// Groups
 	groups := sessionID.Group("/groups")
+	groups.Get("/", handlers.ListGroups)
 	groups.Post("/", handlers.CreateGroup)
 	groups.Get("/:jid", handlers.GetGroupInfo)
 	groups.Post("/:jid/participants/add", handlers.AddParticipants)
@@ -43,6 +44,9 @@ func SetupRoutes(app *fiber.App) {
 	groups.Patch("/:jid/subject", handlers.UpdateGroupSubject)
 	groups.Patch("/:jid/description", handlers.UpdateGroupDescription)
 	groups.Get("/:jid/invite", handlers.GetGroupInviteLink)
+
+	// Contacts
+	sessionID.Post("/contacts/check", handlers.CheckContacts)
 
 	// Chats
 	chats := sessionID.Group("/chats")

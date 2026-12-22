@@ -51,6 +51,8 @@ tags:
     description: Kirim pesan dan unduh media
   - name: Groups
     description: Kelola grup
+  - name: Contacts
+    description: Cek nomor
   - name: Chats
     description: Tanda baca dan indikator mengetik
   - name: Calls
@@ -1624,6 +1626,77 @@ paths:
                     error:
                       message: 'Failed to download media: download failed with status code 410'
   /sessions/{sessionId}/groups:
+    get:
+      tags:
+        - Groups
+      operationId: listGroups
+      summary: Daftar grup yang diikuti
+      description: Pakai `jid` sebagai `to` saat mengirim pesan. Daftar peserta tidak disertakan; ambil lewat info grup. Data diambil langsung dari WhatsApp, jadi simpan hasilnya dan jangan dipanggil terus-menerus.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '200':
+          description: Daftar grup, urut nama. Array kosong kalau tidak ikut grup apa pun
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/GroupSummary'
+              example:
+                success: true
+                data:
+                  - jid: 120363012345678901@g.us
+                    name: Tim Marketing
+                    participantCount: 24
+                    isAdmin: true
+                    isAnnounce: false
+                    isCommunity: false
+                    createdAt: '2026-12-01T09:00:00+07:00'
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to list groups
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to list groups: info query timed out'
     post:
       tags:
         - Groups
@@ -2505,6 +2578,137 @@ paths:
                     success: false
                     error:
                       message: 'Failed to get invite link: info query returned status 403: forbidden'
+  /sessions/{sessionId}/contacts/check:
+    post:
+      tags:
+        - Contacts
+      operationId: checkContacts
+      summary: Cek nomor terdaftar di WhatsApp
+      description: Hasil urut sesuai permintaan. Mengecek banyak nomor dalam waktu singkat berisiko membuat nomor Anda diblokir WhatsApp.
+      security:
+        - SessionApiKey: []
+        - MasterApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phones]
+              properties:
+                phones:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  description: Nomor dengan kode negara. Tanda `+`, spasi, titik, kurung, dan `-` diabaikan. Awalan `0` ditolak.
+                  items:
+                    type: string
+            examples:
+              default:
+                summary: Dua nomor
+                value:
+                  phones:
+                    - '6281234567890'
+                    - +62 898-7654-3210
+      responses:
+        '200':
+          description: Hasil pengecekan
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessResponse'
+                  - type: object
+                    required: [data]
+                    properties:
+                      data:
+                        type: array
+                        items:
+                          type: object
+                          required: [phone, exists, jid]
+                          properties:
+                            phone:
+                              type: string
+                              description: Nomor yang sudah dirapikan, hanya angka
+                            exists:
+                              type: boolean
+                            jid:
+                              type: string
+                              nullable: true
+                              description: Alamat untuk `to` saat mengirim pesan. `null` kalau tidak terdaftar
+              example:
+                success: true
+                data:
+                  - phone: '6281234567890'
+                    exists: true
+                    jid: 6281234567890@s.whatsapp.net
+                  - phone: '6289876543210'
+                    exists: false
+                    jid: null
+        '400':
+          description: Permintaan tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                invalidRequest:
+                  summary: Body bukan JSON, atau phones kosong
+                  value:
+                    success: false
+                    error:
+                      message: Invalid request
+                tooMany:
+                  summary: Lebih dari 50 nomor
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: At most 50 phones per request
+                invalidPhone:
+                  summary: Nomor salah atau tanpa kode negara
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: Invalid phone number at index 0, use the country code, e.g. 6281234567890
+        '401':
+          $ref: '#/components/responses/UnauthorizedSession'
+        '404':
+          description: Sesi tidak ditemukan atau belum tersambung
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                sessionNotFound:
+                  summary: sessionId tidak terdaftar
+                  value:
+                    success: false
+                    error:
+                      code: NOT_FOUND
+                      message: Session not found
+                sessionNotActive:
+                  summary: Sesi ada, tetapi tidak tersambung ke WhatsApp
+                  value:
+                    success: false
+                    error:
+                      message: Session not active or not logged in
+        '500':
+          description: Kesalahan server atau ditolak WhatsApp
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                failed:
+                  summary: Failed to check phones
+                  value:
+                    success: false
+                    error:
+                      message: 'Failed to check phones: info query timed out'
   /sessions/{sessionId}/chats/read:
     post:
       tags:
@@ -3191,6 +3395,28 @@ components:
           type: string
           format: date-time
         updated_at:
+          type: string
+          format: date-time
+    GroupSummary:
+      type: object
+      required: [jid, name, participantCount, isAdmin, isAnnounce, isCommunity, createdAt]
+      properties:
+        jid:
+          type: string
+        name:
+          type: string
+        participantCount:
+          type: integer
+        isAdmin:
+          type: boolean
+          description: Nomor sesi ini admin grup
+        isAnnounce:
+          type: boolean
+          description: Hanya admin yang bisa mengirim pesan
+        isCommunity:
+          type: boolean
+          description: Induk komunitas, bukan grup percakapan
+        createdAt:
           type: string
           format: date-time
     GroupInfo:

@@ -1,8 +1,11 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 	"go.mau.fi/whatsmeow"
@@ -47,6 +50,28 @@ func CreateGroup(c *fiber.Ctx) error {
 			"jid": resp.JID.String(),
 		},
 	})
+}
+
+// ListGroups returns the groups this session has joined, sorted by name.
+func ListGroups(c *fiber.Ctx) error {
+	session, ok := whatsapp.Manager.GetSession(c.Params("sessionId"))
+	if !ok || !session.Client.IsLoggedIn() || session.Client.Store.ID == nil {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
+	}
+
+	infos, err := session.Client.GetJoinedGroups(context.Background())
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to list groups: %v", err)}})
+	}
+
+	groups := make([]whatsapp.GroupSummary, 0, len(infos))
+	for _, info := range infos {
+		groups = append(groups, whatsapp.SummarizeGroup(info, *session.Client.Store.ID, session.Client.Store.LID))
+	}
+	slices.SortFunc(groups, func(a, b whatsapp.GroupSummary) int {
+		return cmp.Or(cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), cmp.Compare(a.JID, b.JID))
+	})
+	return c.JSON(fiber.Map{"success": true, "data": groups})
 }
 
 func GetGroupInfo(c *fiber.Ctx) error {
