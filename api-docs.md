@@ -133,11 +133,19 @@ Selain fungsi dasar di atas, API ini mendukung fitur interaktif layaknya Anda me
    `POST /api/v1/sessions/:sessionId/regenerate-key`
    Kunci lama langsung tidak berlaku. Kunci baru hanya ditampilkan sekali.
 
+7. **Daftar Grup yang Diikuti**
+   `GET /api/v1/sessions/:sessionId/groups`
+   Berisi `jid`, nama, jumlah peserta, dan apakah nomor ini admin. Pakai `jid` sebagai `to` saat mengirim pesan.
+
+8. **Cek Nomor Terdaftar di WhatsApp**
+   `POST /api/v1/sessions/:sessionId/contacts/check`
+   Body: `{ "phones": ["6281234567890"] }`, paling banyak 50 nomor per permintaan. Jangan mengecek banyak nomor sekaligus karena berisiko diblokir WhatsApp.
+
 ### Webhook di versi Go
 - Event yang gagal dikirim disimpan di database dan dicoba lagi sampai 24 jam, juga setelah server di-restart. Pakai header `X-Event-Id` untuk mengabaikan kiriman ganda.
 - Event `connection.update` dikirim saat nomor terputus, diblokir sementara, dikeluarkan, atau tersambung lagi. Contoh: `{ "status": "DISCONNECTED", "reason": "connection_lost", "willReconnect": true, "timestamp": "..." }`.
 
-> Nomor 5 dan 6 hanya ada di versi Go. Bentuk payload webhook, contoh respons, dan daftar error lengkap ada di `golang/openapi.yaml`.
+> Nomor 5 sampai 8 hanya ada di versi Go. Bentuk payload webhook, contoh respons, dan daftar error lengkap ada di `golang/openapi.yaml`.
 
 > [!TIP]
 > File spesifikasi OpenAPI utuh (`openapi.yaml`) sudah saya buatkan di dalam direktori project Anda. Anda bisa mengunggah file tersebut ke **Postman** atau **Swagger Editor** (editor.swagger.io) untuk melihat seluruh API secara visual dan interaktif!
