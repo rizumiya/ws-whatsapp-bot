@@ -116,6 +116,28 @@ func TestWebhookQueue(t *testing.T) {
 	}
 	mu.Unlock()
 
+	// Events that the session did not choose are neither queued nor delivered later.
+	mu.Lock()
+	failing, calls = true, 0
+	mu.Unlock()
+	dispatchWebhook("queue-test", "call.offer", map[string]any{"n": 1})
+	waitFor(t, "a failed attempt", 20*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return calls >= 1 })
+	if err := database.SetWebhookEvents("queue-test", "connection.update,messages.upsert"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "an event that is no longer wanted", 20*time.Second, func() bool { return queueLength(t) == 0 })
+	dispatchWebhook("queue-test", "call.offer", map[string]any{"n": 2})
+	if got := queueLength(t); got != 0 {
+		t.Errorf("queued %d events that were not chosen", got)
+	}
+	dispatchWebhook("queue-test", "messages.upsert", map[string]any{"n": 3})
+	if got := queueLength(t); got != 1 {
+		t.Errorf("queued %d chosen events, want 1", got)
+	}
+	if err := database.SetWebhookEvents("queue-test", ""); err != nil {
+		t.Fatal(err)
+	}
+
 	// Events left over when the webhook is turned off are discarded.
 	mu.Lock()
 	failing = true
@@ -148,6 +170,7 @@ func TestWebhookQueue(t *testing.T) {
 			t.Errorf("claim after lease: %+v", ev)
 		}
 		testSendQueueSQL(t)
+		testBanSurvivesRestart(t)
 	}
 }
 
@@ -233,6 +256,7 @@ type fakeQueue struct {
 	mu     sync.Mutex
 	nextID int64
 	urls   map[string]string
+	events string
 	rows   []*fakeRow
 }
 
@@ -273,6 +297,8 @@ func (s *fakeStmt) Exec(a []driver.Value) (driver.Result, error) {
 		s.q.urls[a[0].(string)] = a[2].(string)
 	case strings.HasPrefix(s.query, "UPDATE api_sessions SET webhook_url"):
 		s.q.urls[a[1].(string)] = a[0].(string)
+	case strings.HasPrefix(s.query, "UPDATE api_sessions SET webhook_events"):
+		s.q.events = a[0].(string)
 	case strings.HasPrefix(s.query, "INSERT INTO webhook_queue"):
 		s.q.nextID++
 		s.q.rows = append(s.q.rows, &fakeRow{s.q.nextID, a[0].(string), a[1].(string), a[2].(string), 0, time.Now(), time.Now()})
@@ -301,8 +327,8 @@ func (s *fakeStmt) Query(a []driver.Value) (driver.Rows, error) {
 	defer s.q.mu.Unlock()
 	now := time.Now()
 	switch {
-	case strings.HasPrefix(s.query, "SELECT api_key"):
-		return &fakeRows{4, [][]driver.Value{{"x", s.q.urls[a[0].(string)], "CONNECTED", ""}}}, nil
+	case strings.HasPrefix(s.query, "SELECT COALESCE(webhook_url"):
+		return &fakeRows{2, [][]driver.Value{{s.q.urls[a[0].(string)], s.q.events}}}, nil
 	case strings.HasPrefix(s.query, "SELECT COUNT(*)"):
 		return &fakeRows{1, [][]driver.Value{{int64(len(s.q.rows))}}}, nil
 	case strings.HasPrefix(s.query, "SELECT DISTINCT session_id"):

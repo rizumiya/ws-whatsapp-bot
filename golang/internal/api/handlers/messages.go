@@ -172,6 +172,7 @@ func getContextInfo(session *whatsapp.ClientSession, sessionID, quotedMessageId,
 type TextMsgReq struct {
 	To              string `json:"to"`
 	Text            string `json:"text"`
+	MessageID       string `json:"messageId"` // chosen by the caller, see message_id.go
 	QuotedMessageId string `json:"quotedMessageId"`
 	QuotedSender    string `json:"quotedSender"` // author of the quoted message
 }
@@ -179,18 +180,37 @@ type TextMsgReq struct {
 func SendText(c *fiber.Ctx) error {
 	sessionID := c.Params("sessionId")
 	session, ok := whatsapp.Manager.GetSession(sessionID)
-	if !ok || !session.Client.IsLoggedIn() {
-		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
-	}
+	active := ok && session.Client.IsLoggedIn()
 
 	var req TextMsgReq
-	if err := c.BodyParser(&req); err != nil || req.To == "" || req.Text == "" {
+	parseErr := c.BodyParser(&req)
+	if !active && req.MessageID == "" {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
+	}
+	if parseErr != nil || req.To == "" || req.Text == "" {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
 	}
 
 	jid, ok := parseJID(req.To)
 	if !ok {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid JID"}})
+	}
+
+	var print string
+	if req.MessageID != "" {
+		if !messageIDPattern.MatchString(req.MessageID) {
+			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": invalidMessageID}})
+		}
+		content := req
+		content.To, content.MessageID = "", ""
+		print = fingerprint("text", jid.String(), content)
+		// Before the session check, because the answer may be needed after a logout too.
+		if handled, err := replayDirect(c, sessionID, req.MessageID, print); handled {
+			return err
+		}
+		if !active {
+			return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
+		}
 	}
 
 	ctxInfo, err := getContextInfo(session, sessionID, req.QuotedMessageId, req.QuotedSender, jid)
@@ -205,8 +225,24 @@ func SendText(c *fiber.Ctx) error {
 		},
 	}
 
-	simulateTyping(session.Client, jid)
-	resp, err := sendAndLog(session, sessionID, jid, msg)
+	var resp whatsmeow.SendResponse
+	send := func(extra ...whatsmeow.SendRequestExtra) error {
+		simulateTyping(session.Client, jid)
+		resp, err = sendAndLog(session, sessionID, jid, msg, extra...)
+		return err
+	}
+	if req.MessageID == "" {
+		err = send()
+	} else {
+		err = sendReserved(sessionID, req.MessageID, jid.String(), print, func() error {
+			return send(whatsmeow.SendRequestExtra{ID: req.MessageID})
+		})
+		if errors.Is(err, database.ErrDuplicateMessage) { // the same request at the same time
+			if handled, err := replayDirect(c, sessionID, req.MessageID, print); handled {
+				return err
+			}
+		}
+	}
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send text: %v", err)}})
 	}
@@ -221,7 +257,8 @@ func SendText(c *fiber.Ctx) error {
 
 type MediaMsgReq struct {
 	To              string `json:"to"`
-	Type            string `json:"type"` // image, video, audio, document, sticker
+	Type            string `json:"type"`      // image, video, audio, document, sticker
+	MessageID       string `json:"messageId"` // chosen by the caller, see message_id.go
 	URL             string `json:"url"`
 	Base64          string `json:"base64"`
 	Caption         string `json:"caption"`
@@ -243,12 +280,14 @@ var mediaTypes = map[string]whatsmeow.MediaType{
 func SendMedia(c *fiber.Ctx) error {
 	sessionID := c.Params("sessionId")
 	session, ok := whatsapp.Manager.GetSession(sessionID)
-	if !ok || !session.Client.IsLoggedIn() {
-		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
-	}
+	active := ok && session.Client.IsLoggedIn()
 
 	var req MediaMsgReq
-	if err := c.BodyParser(&req); err != nil || req.To == "" || req.Type == "" {
+	parseErr := c.BodyParser(&req)
+	if !active && req.MessageID == "" {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
+	}
+	if parseErr != nil || req.To == "" || req.Type == "" {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
 	}
 	if _, ok := mediaTypes[req.Type]; !ok {
@@ -260,17 +299,53 @@ func SendMedia(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid JID"}})
 	}
 
+	var print string
+	if req.MessageID != "" {
+		if !messageIDPattern.MatchString(req.MessageID) {
+			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": invalidMessageID}})
+		}
+		content := req
+		content.To, content.MessageID = "", ""
+		print = fingerprint("media", jid.String(), content)
+		// Before the session check, because the answer may be needed after a logout too.
+		if handled, err := replayDirect(c, sessionID, req.MessageID, print); handled {
+			return err
+		}
+		if !active {
+			return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
+		}
+	}
+
 	ctxInfo, err := getContextInfo(session, sessionID, req.QuotedMessageId, req.QuotedSender, jid)
 	if err != nil {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": err.Error()}})
 	}
 
-	msg, mediaErr := buildMediaMessage(session.Client, &req, ctxInfo)
-	if mediaErr != nil {
+	var resp whatsmeow.SendResponse
+	send := func(extra ...whatsmeow.SendRequestExtra) error {
+		msg, mediaErr := buildMediaMessage(session.Client, &req, ctxInfo)
+		if mediaErr != nil {
+			return mediaErr
+		}
+		resp, err = sendAndLog(session, sessionID, jid, msg, extra...)
+		return err
+	}
+	if req.MessageID == "" {
+		err = send()
+	} else {
+		err = sendReserved(sessionID, req.MessageID, jid.String(), print, func() error {
+			return send(whatsmeow.SendRequestExtra{ID: req.MessageID})
+		})
+		if errors.Is(err, database.ErrDuplicateMessage) { // the same request at the same time
+			if handled, err := replayDirect(c, sessionID, req.MessageID, print); handled {
+				return err
+			}
+		}
+	}
+	var mediaErr *mediaError
+	if errors.As(err, &mediaErr) {
 		return c.Status(mediaErr.status).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": mediaErr.message}})
 	}
-
-	resp, err := sendAndLog(session, sessionID, jid, msg)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": fmt.Sprintf("Failed to send media: %v", err)}})
 	}

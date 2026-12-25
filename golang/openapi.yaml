@@ -12,6 +12,7 @@ info:
     | Kunci | Asal | Dipakai untuk |
     |---|---|---|
     | Master API Key | `MASTER_API_KEY` di `.env` | Semua endpoint |
+    | Kunci berawalan | `PROVISIONER_KEYS` di `.env` | Semua endpoint, tetapi hanya untuk sesi yang ID-nya berawalan tertentu |
     | Session API Key | Respons `POST /sessions` | Endpoint milik sesi itu, kecuali `webhook` dan `regenerate-key` |
 
     ## Format respons
@@ -23,11 +24,20 @@ info:
     | 400 | Body atau parameter salah |
     | 401 | Kunci API salah atau kosong |
     | 404 | Sesi/data tidak ada, atau sesi belum tersambung ke WhatsApp |
+    | 409 | `messageId` sudah dipakai untuk pesan lain |
     | 413 | File atau body terlalu besar |
     | 500 | Kesalahan server, atau permintaan ditolak WhatsApp |
 
-    `sessionId` yang tidak ada selalu dijawab 404 lebih dulu, sebelum kunci diperiksa. Alamat yang tidak dikenal dan body yang terlalu besar dijawab dengan teks biasa, bukan JSON.
+    `sessionId` yang tidak ada selalu dijawab 404 lebih dulu, sebelum kunci diperiksa. Untuk kunci berawalan, sesi di luar awalannya dijawab persis sama. Alamat yang tidak dikenal dan body yang terlalu besar dijawab dengan teks biasa, bukan JSON.
     Pesan 500 setelah tanda titik dua berasal dari WhatsApp, jadi isinya bisa berbeda dari contoh.
+
+    ## Mengulang permintaan kirim
+    Isi `messageId` sendiri (`3EB0` diikuti 18 angka heksadesimal huruf besar) di `/messages/text`, `/messages/media`, atau tiap pesan di `/queue`. Kalau responsnya hilang, ulangi permintaan yang sama persis: pesan tidak dikirim dua kali, dan responsnya berisi status yang ada.
+
+    - ID berlaku per sesi dan diingat 7 hari sejak statusnya terakhir berubah. Menghapus sesi juga menghapus ingatan ini.
+    - Isi, penerima, atau endpoint yang berbeda dengan ID yang sama dijawab 409.
+    - Kalau pesan pasti belum terkirim (misalnya sesi belum tersambung), ID-nya boleh dipakai lagi.
+    - Status `FAILED` tidak dicoba lagi. Pakai ID baru kalau memang ingin mengirim ulang.
 
     ## Menerima pesan (webhook)
     Pesan masuk dikirim sebagai `POST` ke `webhookUrl` sesi. Atur saat membuat sesi atau lewat `PATCH /sessions/{sessionId}/webhook`. Bentuk payload tiap event ada di bagian **Callbacks** kedua endpoint itu.
@@ -167,6 +177,13 @@ paths:
                   format: uri
                   description: Opsional. URL http/https penerima event
                   example: https://n8n.example.com/webhook/whatsapp
+                events:
+                  type: array
+                  nullable: true
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/WebhookEvent'
+                  description: Opsional. Event yang dikirim ke webhook. Kosong atau `null` berarti semua
             examples:
               withWebhook:
                 summary: Dengan webhook
@@ -232,6 +249,13 @@ paths:
                     error:
                       code: VALIDATION_ERROR
                       message: webhookUrl must be a valid http or https URL
+                badEvents:
+                  summary: Event tidak dikenal, atau daftarnya kosong
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: events must be a non-empty list, or null for all events
                 exists:
                   summary: sessionId sudah dipakai
                   value:
@@ -241,6 +265,17 @@ paths:
                       message: Session already exists
         '401':
           $ref: '#/components/responses/UnauthorizedMaster'
+        '403':
+          description: Kunci berawalan dipakai untuk ID di luar awalannya
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                success: false
+                error:
+                  code: FORBIDDEN
+                  message: This key can only manage sessions that start with rs-
         '500':
           description: Kesalahan server
           content:
@@ -308,6 +343,27 @@ paths:
                             type: string
                           runtime:
                             $ref: '#/components/schemas/Runtime'
+                          reason:
+                            type: string
+                            nullable: true
+                            enum: [connection_lost, connect_failure, temporary_ban, stream_replaced, client_outdated, logged_out, qr_expired, null]
+                            description: 'Penyebab status `DISCONNECTED` atau `LOGGED_OUT`. `null` kalau tidak ada atau belum diketahui. `qr_expired` berarti QR habis sebelum dipindai; arti lainnya sama dengan event `connection.update`'
+                          statusChangedAt:
+                            type: string
+                            format: date-time
+                            nullable: true
+                            description: Terakhir kali `status` atau `reason` berubah. Mengganti kunci atau webhook tidak mengubahnya
+                          retryAt:
+                            type: string
+                            format: date-time
+                            nullable: true
+                            description: Kapan server menyambung lagi sendiri. Hanya ada untuk `temporary_ban` dan `connect_failure`
+                          events:
+                            type: array
+                            nullable: true
+                            items:
+                              $ref: '#/components/schemas/WebhookEvent'
+                            description: Event yang dikirim ke webhook; `null` berarti semua
               example:
                 success: true
                 data:
@@ -316,6 +372,10 @@ paths:
                   status: CONNECTED
                   webhook_url: https://n8n.example.com/webhook/whatsapp
                   runtime: socket
+                  reason: null
+                  statusChangedAt: '2026-12-25T03:00:00.123456Z'
+                  retryAt: null
+                  events: null
         '401':
           $ref: '#/components/responses/UnauthorizedSession'
         '404':
@@ -587,7 +647,7 @@ paths:
       description: |
         Mengganti `webhookUrl` tanpa memutus koneksi WhatsApp. Kirim `null` atau string kosong untuk mematikan webhook.
 
-        Hanya **Master API Key**, karena server sendiri yang akan mengirim permintaan ke URL ini. Event baru langsung memakai URL baru; percobaan ulang yang sudah terjadwal tetap menuju URL lama.
+        Hanya **Master API Key** atau kunci berawalan, karena server sendiri yang akan mengirim permintaan ke URL ini. Event baru langsung memakai URL baru; percobaan ulang yang sudah terjadwal tetap menuju URL lama.
       security:
         - MasterApiKey: []
       parameters:
@@ -605,6 +665,13 @@ paths:
                   type: string
                   nullable: true
                   description: URL http/https, atau `null`/kosong untuk mematikan
+                events:
+                  type: array
+                  nullable: true
+                  minItems: 1
+                  items:
+                    $ref: '#/components/schemas/WebhookEvent'
+                  description: Opsional. Tidak dikirim berarti pilihan event tidak berubah; `null` berarti semua event
             examples:
               set:
                 summary: Ganti URL
@@ -670,6 +737,13 @@ paths:
                     error:
                       code: VALIDATION_ERROR
                       message: webhookUrl must be a valid http or https URL
+                badEvents:
+                  summary: Event tidak dikenal, atau daftarnya kosong
+                  value:
+                    success: false
+                    error:
+                      code: VALIDATION_ERROR
+                      message: events must be a non-empty list, or null for all events
         '401':
           $ref: '#/components/responses/UnauthorizedMasterOnSession'
         '404':
@@ -716,7 +790,7 @@ paths:
         - Sessions
       operationId: regenerateSessionKey
       summary: Buat ulang kunci API sesi
-      description: Kunci lama langsung tidak berlaku, koneksi WhatsApp tidak terputus. Kunci baru **hanya ditampilkan sekali**. Hanya Master API Key.
+      description: Kunci lama langsung tidak berlaku, koneksi WhatsApp tidak terputus. Kunci baru **hanya ditampilkan sekali**. Hanya Master API Key atau kunci berawalan.
       security:
         - MasterApiKey: []
       parameters:
@@ -842,6 +916,8 @@ paths:
               properties:
                 to:
                   $ref: '#/components/schemas/Jid'
+                messageId:
+                  $ref: '#/components/schemas/ChosenMessageId'
                 text:
                   type: string
                   minLength: 1
@@ -895,10 +971,29 @@ paths:
                           messageId:
                             type: string
                             description: Simpan untuk react, revoke, atau quote
+                          status:
+                            type: string
+                            enum: [SENT]
+                            description: Hanya ada pada permintaan ulang dengan `messageId` yang sama
+                          duplicate:
+                            type: boolean
+                            description: '`true` kalau pesan ini sudah terkirim sebelumnya dan tidak dikirim lagi'
               example:
                 success: true
                 data:
                   messageId: 3EB0C767D26A1B2C3D4E
+        '202':
+          description: Permintaan sebelumnya dengan `messageId` yang sama masih dikirim. Tanyakan lagi nanti
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+                data:
+                  messageId: 3EB0A1B2C3D4E5F6071829
+                  status: SENDING
+                  duplicate: true
         '400':
           description: Permintaan tidak valid
           content:
@@ -952,6 +1047,8 @@ paths:
                     success: false
                     error:
                       message: Session not active or not logged in
+        '409':
+          $ref: '#/components/responses/MessageIdConflict'
         '500':
           description: Kesalahan server atau ditolak WhatsApp
           content:
@@ -959,6 +1056,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
               examples:
+                replayFailed:
+                  summary: Permintaan ulang; pesan dengan `messageId` ini gagal sebelumnya dan tidak dikirim lagi
+                  value:
+                    success: false
+                    error:
+                      code: SEND_FAILED
+                      message: 'Failed to send message: server stopped while sending, the message may have been delivered'
                 failed:
                   summary: Failed to send text
                   value:
@@ -993,6 +1097,8 @@ paths:
               properties:
                 to:
                   $ref: '#/components/schemas/Jid'
+                messageId:
+                  $ref: '#/components/schemas/ChosenMessageId'
                 type:
                   type: string
                   enum:
@@ -1079,10 +1185,29 @@ paths:
                           messageId:
                             type: string
                             description: Simpan untuk react, revoke, atau quote
+                          status:
+                            type: string
+                            enum: [SENT]
+                            description: Hanya ada pada permintaan ulang dengan `messageId` yang sama
+                          duplicate:
+                            type: boolean
+                            description: '`true` kalau pesan ini sudah terkirim sebelumnya dan tidak dikirim lagi'
               example:
                 success: true
                 data:
                   messageId: 3EB0C767D26A1B2C3D4E
+        '202':
+          description: Permintaan sebelumnya dengan `messageId` yang sama masih dikirim. Tanyakan lagi nanti
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuccessResponse'
+              example:
+                success: true
+                data:
+                  messageId: 3EB0A1B2C3D4E5F6071829
+                  status: SENDING
+                  duplicate: true
         '400':
           description: Permintaan tidak valid
           content:
@@ -1205,6 +1330,8 @@ paths:
               schema:
                 type: string
               example: Request Entity Too Large
+        '409':
+          $ref: '#/components/responses/MessageIdConflict'
         '500':
           description: Kesalahan server atau ditolak WhatsApp
           content:
@@ -1647,7 +1774,7 @@ paths:
         - Pesan yang belum terkirim dalam 48 jam dibatalkan dengan status `FAILED`.
         - Pesan yang gagal tidak dicoba lagi, supaya penerima tidak mendapat pesan ganda.
         - Pesan lewat endpoint `/messages/*` tetap langsung dikirim, tanpa antrean ini.
-        - Jangan mengulang permintaan yang sudah dijawab 202, karena pesannya akan masuk antrean dua kali.
+        - Permintaan yang diulang masuk antrean dua kali, kecuali tiap pesan diberi `messageId`. Permintaan yang sama lalu dijawab dengan batch yang sudah ada.
       security:
         - SessionApiKey: []
         - MasterApiKey: []
@@ -1725,6 +1852,16 @@ paths:
                                 messageId:
                                   type: string
                                   description: ID pesan di WhatsApp; cocokkan dengan event `message-receipt.update`
+                                status:
+                                  type: string
+                                  enum: [PENDING, SENDING, SENT, FAILED, CANCELLED]
+                                  description: Hanya ada pada permintaan ulang
+                                error:
+                                  type: string
+                                  description: Hanya ada pada permintaan ulang, kalau ada galat
+                          duplicate:
+                            type: boolean
+                            description: '`true` kalau permintaan ini sudah pernah diterima; tidak ada pesan baru yang masuk antrean'
               example:
                 success: true
                 data:
@@ -1790,6 +1927,8 @@ paths:
                     success: false
                     error:
                       message: Session not active or not logged in
+        '409':
+          $ref: '#/components/responses/MessageIdConflict'
         '429':
           description: Antrean penuh (5000 pesan menunggu)
           content:
@@ -3696,6 +3835,17 @@ components:
         type: string
       example: 3EB0C767D26A1B2C3D4E
   responses:
+    MessageIdConflict:
+      description: '`messageId` sudah dipakai untuk pesan dengan isi, penerima, atau endpoint lain. Tidak ada yang dikirim'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            success: false
+            error:
+              code: MESSAGE_ID_CONFLICT
+              message: messageId was already used for a different message
     UnauthorizedMaster:
       description: Kunci API salah
       content:
@@ -3783,9 +3933,20 @@ components:
                 - NOT_ACTIVE
                 - PAIRING_ERROR
                 - QUEUE_FULL
+                - FORBIDDEN
+                - MESSAGE_ID_CONFLICT
+                - SEND_FAILED
               description: Tidak selalu ada; pakai status HTTP sebagai acuan utama
             message:
               type: string
+    ChosenMessageId:
+      type: string
+      pattern: ^3EB0[0-9A-F]{18}$
+      description: Opsional. ID pesan pilihan Anda, supaya permintaan aman diulang. Lihat "Mengulang permintaan kirim"
+      example: 3EB0A1B2C3D4E5F6071829
+    WebhookEvent:
+      type: string
+      enum: [messages.upsert, message-receipt.update, presence.update, call.offer, connection.update]
     Jid:
       type: string
       description: 'Nomor: `628xxx@s.whatsapp.net` (atau `628xxx` saja). Grup: `id@g.us`.'
@@ -3845,6 +4006,8 @@ components:
       properties:
         to:
           $ref: '#/components/schemas/Jid'
+        messageId:
+          $ref: '#/components/schemas/ChosenMessageId'
         text:
           type: string
         type:
@@ -4191,6 +4354,10 @@ components:
         willReconnect:
           type: boolean
           description: '`false` berarti sesi tidak akan tersambung lagi sendiri'
+        retryAt:
+          type: string
+          format: date-time
+          description: Kapan server menyambung lagi sendiri. Hanya ada untuk `temporary_ban` dan `connect_failure`
         timestamp:
           type: string
           format: date-time

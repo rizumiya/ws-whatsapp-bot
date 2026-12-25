@@ -25,6 +25,7 @@ var (
 const webhookCacheTTL = 30 * time.Second
 
 type webhookCacheEntry struct {
+	events    string
 	url       string
 	expiresAt time.Time
 }
@@ -62,6 +63,10 @@ func InitDB(cfg *config.Config) {
 	);
 	ALTER TABLE api_sessions ADD COLUMN IF NOT EXISTS phone_number VARCHAR(30) DEFAULT '';
 	ALTER TABLE api_sessions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+	ALTER TABLE api_sessions ADD COLUMN IF NOT EXISTS webhook_events TEXT NOT NULL DEFAULT '';
+	ALTER TABLE api_sessions ADD COLUMN IF NOT EXISTS status_reason VARCHAR(32) NOT NULL DEFAULT '';
+	ALTER TABLE api_sessions ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMP WITH TIME ZONE;
+	ALTER TABLE api_sessions ADD COLUMN IF NOT EXISTS retry_at TIMESTAMP WITH TIME ZONE;
 	`
 	_, err = DB.Exec(createTableQuery)
 	if err != nil {
@@ -117,23 +122,24 @@ func GetSessionData(sessionID string) (apiKey string, webhookURL string, status 
 	return
 }
 
-// GetWebhookURL returns the webhook URL of a session using a short-lived cache,
-// so high-frequency events do not hit PostgreSQL on every dispatch.
-func GetWebhookURL(sessionID string) (string, error) {
+// GetWebhook returns the webhook URL of a session and the events it wants, separated by
+// commas ("" means all). It uses a short-lived cache, so high-frequency events do not hit
+// PostgreSQL on every dispatch.
+func GetWebhook(sessionID string) (url, events string, err error) {
 	if v, ok := webhookCache.Load(sessionID); ok {
 		e := v.(webhookCacheEntry)
 		if time.Now().Before(e.expiresAt) {
-			return e.url, nil
+			return e.url, e.events, nil
 		}
 	}
-	_, url, _, _, err := GetSessionData(sessionID)
+	err = DB.QueryRow(`SELECT COALESCE(webhook_url, ''), webhook_events FROM api_sessions WHERE session_id = $1`, sessionID).Scan(&url, &events)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	} else if err != nil {
-		return "", err
+		return "", "", err
 	}
-	webhookCache.Store(sessionID, webhookCacheEntry{url: url, expiresAt: time.Now().Add(webhookCacheTTL)})
-	return url, nil
+	webhookCache.Store(sessionID, webhookCacheEntry{url: url, events: events, expiresAt: time.Now().Add(webhookCacheTTL)})
+	return url, events, nil
 }
 
 func LogWebhook(sessionID, eventType string, payload []byte, status *int, retryCount int, state string) {
@@ -206,10 +212,48 @@ func UpdateSessionWebhook(sessionID, webhookURL string) (bool, error) {
 	return n > 0, nil
 }
 
-func UpdateSessionStatus(sessionID, status string) error {
-	query := `UPDATE api_sessions SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE session_id = $2`
-	_, err := DB.Exec(query, status, sessionID)
+// SetWebhookEvents limits the events sent to the webhook; "" means all.
+func SetWebhookEvents(sessionID, events string) error {
+	_, err := DB.Exec(`UPDATE api_sessions SET webhook_events = $1, updated_at = CURRENT_TIMESTAMP WHERE session_id = $2`, events, sessionID)
+	webhookCache.Delete(sessionID)
 	return err
+}
+
+func UpdateSessionStatus(sessionID, status string) error {
+	return SetSessionStatus(sessionID, status, "", nil)
+}
+
+// SetSessionStatus stores why a session has its status and when the server will try to
+// connect again by itself, if it will.
+func SetSessionStatus(sessionID, status, reason string, retryAt *time.Time) error {
+	_, err := DB.Exec(`UPDATE api_sessions SET
+		status_changed_at = CASE WHEN status IS DISTINCT FROM $1::varchar OR status_reason <> $2::varchar THEN NOW() ELSE status_changed_at END,
+		status = $1::varchar, status_reason = $2::varchar, retry_at = $3, updated_at = CURRENT_TIMESTAMP
+		WHERE session_id = $4`, status, reason, retryAt, sessionID)
+	return err
+}
+
+// MarkDisconnected is for outages without a known cause. It keeps the cause of an outage
+// that is already recorded, such as a temporary ban.
+func MarkDisconnected(sessionID, reason string) error {
+	_, err := DB.Exec(`UPDATE api_sessions SET
+		status_changed_at = CASE WHEN status IS DISTINCT FROM 'DISCONNECTED' OR status_reason <> $1::varchar THEN NOW() ELSE status_changed_at END,
+		status = 'DISCONNECTED', status_reason = $1::varchar, retry_at = NULL, updated_at = CURRENT_TIMESTAMP
+		WHERE session_id = $2 AND (status IS DISTINCT FROM 'DISCONNECTED' OR status_reason = '')`, reason, sessionID)
+	return err
+}
+
+type SessionDetail struct {
+	Reason          string
+	StatusChangedAt *time.Time // nil until the status changes for the first time
+	RetryAt         *time.Time
+	WebhookEvents   string
+}
+
+func GetSessionDetail(sessionID string) (d SessionDetail, err error) {
+	err = DB.QueryRow(`SELECT status_reason, status_changed_at, retry_at, webhook_events FROM api_sessions WHERE session_id = $1`, sessionID).
+		Scan(&d.Reason, &d.StatusChangedAt, &d.RetryAt, &d.WebhookEvents)
+	return
 }
 
 func UpdateSessionJID(sessionID, jid, phoneNumber string) error {

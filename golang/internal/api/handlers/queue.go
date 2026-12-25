@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -34,6 +35,8 @@ type QueueItem struct {
 	FileName string `json:"fileName,omitempty"`
 	Mimetype string `json:"mimetype,omitempty"`
 	Ptt      bool   `json:"ptt,omitempty"`
+
+	MessageID string `json:"messageId,omitempty"` // chosen by the caller, see message_id.go
 }
 
 type QueueReq struct {
@@ -43,6 +46,9 @@ type QueueReq struct {
 func (it QueueItem) validate() error {
 	if _, ok := parseJID(it.To); !ok {
 		return errors.New("invalid or missing to")
+	}
+	if it.MessageID != "" && !messageIDPattern.MatchString(it.MessageID) {
+		return errors.New(invalidMessageID)
 	}
 	if it.Type == "" {
 		if it.Text == "" {
@@ -127,12 +133,15 @@ func QueueMessages(c *fiber.Ctx) error {
 	sessionID := c.Params("sessionId")
 	session, ok := whatsapp.Manager.GetSession(sessionID)
 	// A short disconnection is fine: the queue waits for the session to come back.
-	if !ok || session.Client.Store.ID == nil {
-		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
-	}
+	active := ok && session.Client.Store.ID != nil
 
 	var req QueueReq
-	if err := c.BodyParser(&req); err != nil || len(req.Messages) == 0 {
+	parseErr := c.BodyParser(&req)
+	// A repeated request is answered even after a logout.
+	if !active && !slices.ContainsFunc(req.Messages, func(it QueueItem) bool { return it.MessageID != "" }) {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
+	}
+	if parseErr != nil || len(req.Messages) == 0 {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
 	}
 	if len(req.Messages) > maxBatchMessages {
@@ -141,18 +150,37 @@ func QueueMessages(c *fiber.Ctx) error {
 
 	messages := make([]database.QueuedMessage, len(req.Messages))
 	result := make([]fiber.Map, len(req.Messages))
+	chosen := make(map[string]bool)
 	for i, item := range req.Messages {
 		if err := item.validate(); err != nil {
 			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": fmt.Sprintf("Message at index %d: %v", i, err)}})
 		}
 		jid, _ := parseJID(item.To)
+		id, print := item.MessageID, ""
+		if id != "" {
+			if chosen[id] {
+				return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": fmt.Sprintf("Message at index %d: messageId is used twice in this request", i)}})
+			}
+			chosen[id] = true
+			content := item
+			content.To, content.MessageID = "", ""
+			print = fingerprint("queue", jid.String(), content)
+		} else if active {
+			id = session.Client.GenerateMessageID()
+		}
 		payload, err := json.Marshal(item)
 		if err != nil {
 			return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Invalid request"}})
 		}
-		id := session.Client.GenerateMessageID()
-		messages[i] = database.QueuedMessage{MessageID: id, Recipient: jid.String(), Payload: payload}
+		messages[i] = database.QueuedMessage{MessageID: id, Recipient: jid.String(), Payload: payload, Fingerprint: print}
 		result[i] = fiber.Map{"to": jid.String(), "messageId": id}
+	}
+
+	if handled, err := answerReplay(c, sessionID, messages); handled {
+		return err
+	}
+	if !active {
+		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Session not active or not logged in"}})
 	}
 
 	waiting, err := database.CountPendingMessages(sessionID)
@@ -164,7 +192,13 @@ func QueueMessages(c *fiber.Ctx) error {
 	}
 
 	batchID := GenerateAPIKey()[:16]
-	if err := database.EnqueueMessages(sessionID, batchID, messages); err != nil {
+	if err := database.EnqueueMessages(sessionID, batchID, messages); errors.Is(err, database.ErrDuplicateMessage) {
+		// The same request arrived twice at the same time and the other one was first.
+		if handled, err := answerReplay(c, sessionID, messages); handled {
+			return err
+		}
+		return conflict(c)
+	} else if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to queue messages"}})
 	}
 	pause := (sendDelayMin + sendDelayMax) / 2
@@ -175,6 +209,36 @@ func QueueMessages(c *fiber.Ctx) error {
 			"total":            len(messages),
 			"estimatedSeconds": int((time.Duration(waiting+len(messages)) * pause).Seconds()),
 			"messages":         result,
+		},
+	})
+}
+
+// answerReplay answers a repeated queue request with the batch it created the first time.
+// handled is false if the request is new.
+func answerReplay(c *fiber.Ctx, sessionID string, messages []database.QueuedMessage) (handled bool, err error) {
+	known, err := replayQueue(sessionID, messages)
+	if errors.Is(err, database.ErrDuplicateMessage) {
+		return true, conflict(c)
+	} else if err != nil {
+		return true, c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to queue messages"}})
+	} else if known == nil {
+		return false, nil
+	}
+	result := make([]fiber.Map, len(known))
+	for i, m := range known {
+		result[i] = fiber.Map{"to": m.Recipient, "messageId": m.MessageID, "status": m.Status}
+		if m.Error != "" {
+			result[i]["error"] = m.Error
+		}
+	}
+	return true, c.Status(202).JSON(fiber.Map{
+		"success": true,
+		"data": fiber.Map{
+			"batchId":          known[0].BatchID,
+			"total":            len(known),
+			"estimatedSeconds": 0,
+			"messages":         result,
+			"duplicate":        true,
 		},
 	})
 }

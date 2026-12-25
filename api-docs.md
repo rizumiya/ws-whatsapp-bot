@@ -9,9 +9,10 @@ Selamat datang di dokumentasi API WhatsApp Gateway! Tutorial ini dibuat khusus a
 Sistem ini bersifat **Multi-Session**. Artinya, Anda bisa menyambungkan banyak nomor WhatsApp sekaligus ke dalam satu server.
 Setiap nomor WhatsApp yang disambungkan disebut **Sesi (Session)**.
 
-Untuk alasan keamanan, sistem ini menggunakan 2 jenis "Kunci Masuk" (API Key):
+Untuk alasan keamanan, sistem ini menggunakan 3 jenis "Kunci Masuk" (API Key):
 1. **Master API Key**: Kunci rahasia pusat (dari file `.env`). Gunanya HANYA untuk membuat sesi baru atau menghapus sesi.
-2. **Session API Key**: Kunci khusus yang dihasilkan saat Anda membuat sesi baru. Kunci ini dipakai untuk **mengirim pesan** menggunakan nomor tersebut.
+2. **Kunci berawalan** (opsional, versi Go): seperti Master API Key, tetapi hanya untuk sesi yang ID-nya berawalan tertentu, misalnya `rs-`. Diatur lewat `PROVISIONER_KEYS`.
+3. **Session API Key**: Kunci khusus yang dihasilkan saat Anda membuat sesi baru. Kunci ini dipakai untuk **mengirim pesan** menggunakan nomor tersebut.
 
 Semua API Key harus dikirimkan di bagian **Headers** HTTP dengan format:
 `x-api-key: KUNCI_ANDA`
@@ -127,7 +128,7 @@ Selain fungsi dasar di atas, API ini mendukung fitur interaktif layaknya Anda me
 
 5. **Mengubah Webhook** (pakai Master API Key)
    `PATCH /api/v1/sessions/:sessionId/webhook`
-   Body: `{ "webhookUrl": "https://domain-anda.com/webhook" }`, atau `{ "webhookUrl": null }` untuk mematikan.
+   Body: `{ "webhookUrl": "https://domain-anda.com/webhook" }`, atau `{ "webhookUrl": null }` untuk mematikan. Tambahkan `"events": ["messages.upsert"]` untuk memilih event; tanpa pilihan, semua event dikirim.
 
 6. **Membuat Ulang Kunci API Sesi** (pakai Master API Key)
    `POST /api/v1/sessions/:sessionId/regenerate-key`
@@ -145,6 +146,7 @@ Selain fungsi dasar di atas, API ini mendukung fitur interaktif layaknya Anda me
    `POST /api/v1/sessions/:sessionId/queue`
    Body: `{ "messages": [ { "to": "6281234567890@s.whatsapp.net", "text": "Halo" } ] }`, paling banyak 1000 pesan per permintaan. Untuk media, ganti `text` dengan `type`, `url`, dan `caption`.
    Pesan dikirim satu per satu dengan jeda acak 5–15 detik (atur lewat `SEND_DELAY_MIN` dan `SEND_DELAY_MAX`). Responsnya berisi `batchId`.
+   - Supaya aman diulang saat respons hilang, isi `messageId` sendiri di tiap pesan (`3EB0` diikuti 18 angka heksadesimal huruf besar). Berlaku juga di `/messages/text` dan `/messages/media`.
    - Lihat status: `GET /api/v1/sessions/:sessionId/queue/:batchId`
    - Batalkan sisanya: `DELETE /api/v1/sessions/:sessionId/queue/:batchId`
 
