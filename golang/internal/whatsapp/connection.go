@@ -28,6 +28,8 @@ type ConnectionEvent struct {
 	Reason        string    `json:"reason,omitempty"` // empty when CONNECTED
 	WillReconnect bool      `json:"willReconnect"`
 	Timestamp     time.Time `json:"timestamp"`
+	// When the server will connect again by itself, if that time is fixed.
+	RetryAt *time.Time `json:"retryAt,omitempty"`
 }
 
 // notifyConnected reports CONNECTED unless that is already what the receiver knows.
@@ -100,11 +102,29 @@ func (cs *ClientSession) connectionFailed(reason string, retryAfter time.Duratio
 	if cs.isClosed() {
 		return
 	}
-	_ = database.UpdateSessionStatus(cs.SessionID, "DISCONNECTED")
-	cs.notifyDown("DISCONNECTED", reason, retryAfter > 0)
+	retryAt := retryTime(retryAfter)
+	_ = database.SetSessionStatus(cs.SessionID, "DISCONNECTED", reason, retryAt)
+	cs.report(ConnectionEvent{Status: "DISCONNECTED", Reason: reason, WillReconnect: retryAt != nil, RetryAt: retryAt})
 	if retryAfter > 0 {
 		cs.reconnectLater(retryAfter)
 	}
+}
+
+func retryTime(after time.Duration) *time.Time {
+	if after <= 0 {
+		return nil
+	}
+	at := time.Now().Add(after).Truncate(time.Second)
+	return &at
+}
+
+// banWait is how long a temporary ban recorded before a server restart still lasts.
+func banWait(sessionID string) time.Duration {
+	d, err := database.GetSessionDetail(sessionID)
+	if err != nil || d.Reason != "temporary_ban" || d.RetryAt == nil {
+		return 0
+	}
+	return max(time.Until(*d.RetryAt), 0)
 }
 
 // reconnectLater connects again after failures that whatsmeow does not retry itself.
@@ -115,6 +135,7 @@ func (cs *ClientSession) reconnectLater(delay time.Duration) {
 		}
 		if err := cs.Client.Connect(); err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
 			log.Printf("Failed to reconnect session %s: %v", cs.SessionID, err)
+			_ = database.SetSessionStatus(cs.SessionID, "DISCONNECTED", "connect_failure", retryTime(reconnectDelay))
 			cs.reconnectLater(reconnectDelay)
 		}
 	})
@@ -130,7 +151,7 @@ func retryRestore(sessionID string) {
 			return
 		}
 		if err == nil {
-			started, err := startSession(sessionID, true)
+			started, err := startSession(sessionID, true, banWait(sessionID))
 			if err == nil {
 				if started != nil {
 					log.Printf("Session %s restored after retry", sessionID)

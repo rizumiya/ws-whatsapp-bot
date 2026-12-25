@@ -3,6 +3,7 @@ package config
 import (
 	"log"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -21,6 +22,14 @@ type Config struct {
 	DeviceName     string
 	SendDelayMin   int // seconds between queued messages
 	SendDelayMax   int
+	Provisioners   []Provisioner
+}
+
+// Provisioner is a key that manages only the sessions whose ID starts with Prefix. Only
+// the hash is configured, so the key itself is known to its owner alone.
+type Provisioner struct {
+	Prefix  string
+	KeyHash string // SHA-256, lower-case hex
 }
 
 func LoadConfig() *Config {
@@ -47,6 +56,7 @@ func LoadConfig() *Config {
 		DeviceName:     strings.TrimSpace(getEnv("DEVICE_NAME", "rizumiya")),
 		SendDelayMin:   parseSeconds(getEnv("SEND_DELAY_MIN", ""), 5),
 		SendDelayMax:   parseSeconds(getEnv("SEND_DELAY_MAX", ""), 15),
+		Provisioners:   ParseProvisioners(getEnv("PROVISIONER_KEYS", "")),
 	}
 }
 
@@ -55,6 +65,27 @@ func getEnv(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// The prefix must end in a separator so that "rs-" cannot also cover "rsud".
+var provisionerEntry = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9_-]*[_-]):([0-9a-fA-F]{64})$`)
+
+// ParseProvisioners reads "prefix:sha256,prefix:sha256". A bad entry is skipped instead of
+// stopping the server, because every other session would go down with it.
+func ParseProvisioners(v string) []Provisioner {
+	var out []Provisioner
+	for i, entry := range strings.Split(v, ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		m := provisionerEntry.FindStringSubmatch(entry)
+		if m == nil {
+			log.Printf("PROVISIONER_KEYS entry %d is ignored: expected prefix-:<sha256 of the key in hex>", i+1)
+			continue
+		}
+		out = append(out, Provisioner{Prefix: m[1], KeyHash: strings.ToLower(m[2])})
+	}
+	return out
 }
 
 // parseSeconds refuses 0 because sending without a pause defeats the queue.

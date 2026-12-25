@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,9 +42,22 @@ func webhookBackoff(attempts int) time.Duration {
 	return 10 * time.Minute
 }
 
+// WebhookEvents are the event types a session can choose from.
+var WebhookEvents = []string{"messages.upsert", "message-receipt.update", "presence.update", "call.offer", "connection.update"}
+
+// webhookFor returns the URL that eventType must be sent to, or "" if the session has no
+// webhook or did not ask for this event.
+func webhookFor(sessionID, eventType string) (string, error) {
+	url, events, err := database.GetWebhook(sessionID)
+	if err != nil || events != "" && !slices.Contains(strings.Split(events, ","), eventType) {
+		return "", err
+	}
+	return url, nil
+}
+
 func dispatchWebhook(sessionID, eventType string, payload interface{}) {
 	// On a lookup error the event is still queued; delivery looks the URL up again.
-	if url, err := database.GetWebhookURL(sessionID); err == nil && url == "" {
+	if url, err := webhookFor(sessionID, eventType); err == nil && url == "" {
 		return
 	}
 	body, err := json.Marshal(payload)
@@ -56,7 +71,7 @@ func dispatchWebhook(sessionID, eventType string, payload interface{}) {
 		case presenceSem <- struct{}{}:
 			go func() {
 				defer func() { <-presenceSem }()
-				if url, err := database.GetWebhookURL(sessionID); err == nil && url != "" {
+				if url, err := webhookFor(sessionID, eventType); err == nil && url != "" {
 					_, _ = postWebhook(url, sessionID, eventType, "", body)
 				}
 			}()
@@ -171,12 +186,12 @@ func StopWebhookWorker(timeout time.Duration) {
 }
 
 func deliverWebhook(ev database.QueuedWebhook) {
-	url, err := database.GetWebhookURL(ev.SessionID)
+	url, err := webhookFor(ev.SessionID, ev.EventType)
 	if err != nil {
 		database.RetryWebhookAfter(ev.ID, webhookBackoff(ev.Attempts))
 		return
 	}
-	if url == "" { // webhook was turned off
+	if url == "" { // webhook or this event was turned off
 		database.DeleteWebhook(ev.ID)
 		return
 	}

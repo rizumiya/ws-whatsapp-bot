@@ -7,11 +7,35 @@ import (
 	"golang-whatsapp-bot/config"
 	"golang-whatsapp-bot/internal/database"
 	"strings"
+	"sync"
 
 	"github.com/gofiber/fiber/v2"
 )
 
-var cfg = config.LoadConfig()
+var cfg = sync.OnceValue(config.LoadConfig)
+
+const prefixKey = "sessionPrefix"
+
+// provisionerPrefix returns the session prefix that apiKey may manage, or "" if it is not
+// a provisioner key.
+func provisionerPrefix(apiKey string) string {
+	if apiKey == "" {
+		return ""
+	}
+	hashed, prefix := HashAPIKey(apiKey), ""
+	for _, p := range cfg().Provisioners {
+		if safeCompare(hashed, p.KeyHash) {
+			prefix = p.Prefix
+		}
+	}
+	return prefix
+}
+
+// SessionPrefix is the prefix the caller is limited to; "" means all sessions.
+func SessionPrefix(c *fiber.Ctx) string {
+	prefix, _ := c.Locals(prefixKey).(string)
+	return prefix
+}
 
 func HashAPIKey(apiKey string) string {
 	sum := sha256.Sum256([]byte(apiKey))
@@ -38,11 +62,16 @@ func extractAPIKey(c *fiber.Ctx) string {
 	return strings.TrimSpace(apiKey)
 }
 
-func MasterAuth() fiber.Handler {
+// ProvisionerAuth accepts the master key and provisioner keys. Handlers without a session in
+// the path must respect SessionPrefix; for the others SessionAuth has checked it already.
+func ProvisionerAuth() fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		apiKey := extractAPIKey(c)
 
-		if !safeCompare(apiKey, cfg.MasterAPIKey) {
+		prefix := provisionerPrefix(apiKey)
+		c.Locals(prefixKey, prefix)
+
+		if prefix == "" && !safeCompare(apiKey, cfg().MasterAPIKey) {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 				"success": false,
 				"error": fiber.Map{
@@ -71,8 +100,12 @@ func SessionAuth() fiber.Handler {
 			}
 		}
 
+		prefix := provisionerPrefix(apiKey)
+		outside := prefix != "" && !strings.HasPrefix(sessionID, prefix)
+
+		// Sessions outside the prefix must look exactly like missing ones.
 		storedKey, _, _, _, err := database.GetSessionData(sessionID)
-		if err != nil {
+		if err != nil || outside {
 			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{
 				"success": false,
 				"error": fiber.Map{
@@ -83,12 +116,13 @@ func SessionAuth() fiber.Handler {
 		}
 
 		// Master key can access any existing session
-		if safeCompare(apiKey, cfg.MasterAPIKey) {
+		if prefix != "" || safeCompare(apiKey, cfg().MasterAPIKey) {
 			return c.Next()
 		}
 
-		hashedInput := HashAPIKey(apiKey)
-		if !safeCompare(hashedInput, storedKey) && !safeCompare(apiKey, storedKey) {
+		// Only the hash is compared: the stored value itself must not work as a key, or a
+		// leaked database backup would give access to every session.
+		if !safeCompare(HashAPIKey(apiKey), storedKey) {
 			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
 				"success": false,
 				"error": fiber.Map{

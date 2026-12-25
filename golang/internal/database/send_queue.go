@@ -23,6 +23,8 @@ const sendQueueSchema = `
 	);
 	CREATE INDEX IF NOT EXISTS idx_send_queue_pending ON send_queue(session_id, id) WHERE status = 'PENDING';
 	CREATE INDEX IF NOT EXISTS idx_send_queue_batch ON send_queue(session_id, batch_id);
+	ALTER TABLE send_queue ADD COLUMN IF NOT EXISTS fingerprint VARCHAR(64) NOT NULL DEFAULT '';
+	CREATE UNIQUE INDEX IF NOT EXISTS uq_send_queue_client_id ON send_queue(session_id, message_id) WHERE fingerprint <> '';
 `
 
 // Messages that could not be sent for this long, for example because the session was
@@ -35,7 +37,13 @@ type QueuedMessage struct {
 	MessageID string
 	Recipient string
 	Payload   []byte
+
+	// Hash of the content if the caller chose MessageID, otherwise empty.
+	Fingerprint string
 }
+
+// ErrDuplicateMessage means that a message ID chosen by the caller is already in use.
+var ErrDuplicateMessage = errors.New("message ID already used")
 
 type SendBatch struct {
 	BatchID   string    `json:"batchId"`
@@ -60,14 +68,62 @@ type SendQueue struct{}
 
 // EnqueueMessages stores a batch, keeping the given order.
 func EnqueueMessages(sessionID, batchID string, messages []QueuedMessage) error {
-	ids, recipients, payloads := make([]string, len(messages)), make([]string, len(messages)), make([]string, len(messages))
+	ids, recipients, payloads, prints := make([]string, len(messages)), make([]string, len(messages)), make([]string, len(messages)), make([]string, len(messages))
 	for i, m := range messages {
-		ids[i], recipients[i], payloads[i] = m.MessageID, m.Recipient, string(m.Payload)
+		ids[i], recipients[i], payloads[i], prints[i] = m.MessageID, m.Recipient, string(m.Payload), m.Fingerprint
 	}
-	_, err := DB.Exec(`INSERT INTO send_queue (session_id, batch_id, message_id, recipient, payload)
-		SELECT $1, $2, t.m, t.r, t.p
-		FROM unnest($3::text[], $4::text[], $5::text[]) WITH ORDINALITY AS t(m, r, p, n) ORDER BY t.n`,
-		sessionID, batchID, pq.Array(ids), pq.Array(recipients), pq.Array(payloads))
+	_, err := DB.Exec(`INSERT INTO send_queue (session_id, batch_id, message_id, recipient, payload, fingerprint)
+		SELECT $1, $2, t.m, t.r, t.p, t.f
+		FROM unnest($3::text[], $4::text[], $5::text[], $6::text[]) WITH ORDINALITY AS t(m, r, p, f, n) ORDER BY t.n`,
+		sessionID, batchID, pq.Array(ids), pq.Array(recipients), pq.Array(payloads), pq.Array(prints))
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
+		return ErrDuplicateMessage
+	}
+	return err
+}
+
+// ClientMessage is a message whose ID was chosen by the caller. Messages sent directly are
+// kept in send_queue too, with an empty batch ID and without their content, so that one
+// index makes IDs unique per session. They are forgotten after 7 days like the rest.
+type ClientMessage struct {
+	MessageID, BatchID, Recipient, Status, Error, Fingerprint string
+}
+
+// FindClientMessages returns the known messages among ids.
+func FindClientMessages(sessionID string, ids []string) (map[string]ClientMessage, error) {
+	rows, err := DB.Query(`SELECT message_id, batch_id, recipient, status, error, fingerprint FROM send_queue
+		WHERE session_id = $1 AND message_id = ANY($2) AND fingerprint <> ''`, sessionID, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	found := make(map[string]ClientMessage)
+	for rows.Next() {
+		var m ClientMessage
+		if err := rows.Scan(&m.MessageID, &m.BatchID, &m.Recipient, &m.Status, &m.Error, &m.Fingerprint); err != nil {
+			return nil, err
+		}
+		found[m.MessageID] = m
+	}
+	return found, rows.Err()
+}
+
+// ReserveMessage records a direct message before it is sent and returns its row ID.
+// It returns ErrDuplicateMessage if the message ID is taken.
+func ReserveMessage(sessionID, messageID, recipient, fingerprint string) (id int64, err error) {
+	err = DB.QueryRow(`INSERT INTO send_queue (session_id, batch_id, message_id, recipient, payload, status, fingerprint)
+		VALUES ($1, '', $2, $3, '', 'SENDING', $4) ON CONFLICT DO NOTHING RETURNING id`,
+		sessionID, messageID, recipient, fingerprint).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrDuplicateMessage
+	}
+	return
+}
+
+// ReleaseMessage forgets a reserved message that was certainly not sent.
+func ReleaseMessage(id int64) error {
+	_, err := DB.Exec(`DELETE FROM send_queue WHERE id = $1`, id)
 	return err
 }
 
@@ -134,7 +190,7 @@ func ListSendBatches(sessionID, batchID string) ([]SendBatch, error) {
 			COUNT(*) FILTER (WHERE status = 'SENT'),
 			COUNT(*) FILTER (WHERE status = 'FAILED'),
 			COUNT(*) FILTER (WHERE status = 'CANCELLED')
-		FROM send_queue WHERE session_id = $1 AND ($2::text = '' OR batch_id = $2::text)
+		FROM send_queue WHERE session_id = $1 AND batch_id <> '' AND ($2::text = '' OR batch_id = $2::text)
 		GROUP BY batch_id ORDER BY MIN(id) DESC LIMIT 100`, sessionID, batchID)
 	if err != nil {
 		return nil, err

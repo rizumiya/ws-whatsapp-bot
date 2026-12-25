@@ -202,11 +202,12 @@ var startLocks sync.Map
 
 // InitSession starts a session, replacing the running client if there is one.
 func InitSession(sessionID string) (*ClientSession, error) {
-	return startSession(sessionID, false)
+	return startSession(sessionID, false, 0)
 }
 
 // startSession returns nil without an error when onlyIfStopped is set and the session runs.
-func startSession(sessionID string, onlyIfStopped bool) (*ClientSession, error) {
+// A paired session is loaded at once but connects only after wait.
+func startSession(sessionID string, onlyIfStopped bool, wait time.Duration) (*ClientSession, error) {
 	lock, _ := startLocks.LoadOrStore(sessionID, &sync.Mutex{})
 	lock.(*sync.Mutex).Lock()
 	defer lock.(*sync.Mutex).Unlock()
@@ -261,13 +262,18 @@ func startSession(sessionID string, onlyIfStopped bool) (*ClientSession, error) 
 	// becomes CONNECTED only when WhatsApp confirms it.
 	cs := Manager.AddSession(sessionID, client, qrChan, cancel)
 	if client.Store.ID != nil {
-		_ = database.UpdateSessionStatus(sessionID, "DISCONNECTED")
+		_ = database.MarkDisconnected(sessionID, "")
 	} else {
 		_ = database.UpdateSessionStatus(sessionID, "STARTING")
 	}
 	client.AddEventHandler(func(evt interface{}) {
 		handleEvent(cs, evt)
 	})
+
+	if wait > 0 && client.Store.ID != nil {
+		cs.reconnectLater(wait)
+		return cs, nil
+	}
 
 	err = client.Connect()
 	if err != nil {
@@ -291,7 +297,11 @@ func startSession(sessionID string, onlyIfStopped bool) (*ClientSession, error) 
 					_ = database.UpdateSessionStatus(sessionID, "CONNECTED")
 				case "timeout", "err-client-outdated":
 					cs.SetLatestQR("")
-					_ = database.UpdateSessionStatus(sessionID, "DISCONNECTED")
+					reason := "qr_expired"
+					if evt.Event != "timeout" {
+						reason = "client_outdated"
+					}
+					_ = database.SetSessionStatus(sessionID, "DISCONNECTED", reason, nil)
 				}
 			}
 		}()
@@ -322,10 +332,16 @@ func RestoreSessions() {
 			continue
 		}
 
-		_, err = InitSession(id)
+		wait := banWait(id)
+		if wait > 0 {
+			log.Printf("Session %s is temporarily banned, connecting in %s", id, wait.Round(time.Second))
+		}
+		_, err = startSession(id, false, wait)
 		if err != nil {
 			log.Printf("Failed to restore session %s, retrying in background: %v", id, err)
-			_ = database.UpdateSessionStatus(id, "DISCONNECTED")
+			if wait == 0 {
+				_ = database.SetSessionStatus(id, "DISCONNECTED", "connect_failure", nil)
+			}
 			emitConnection(id, ConnectionEvent{Status: "DISCONNECTED", Reason: "connect_failure", WillReconnect: true, Timestamp: time.Now()})
 			go retryRestore(id)
 		} else {
@@ -359,7 +375,7 @@ func handleEvent(cs *ClientSession, evt interface{}) {
 		if cs.isClosed() {
 			return
 		}
-		_ = database.UpdateSessionStatus(sessionID, "LOGGED_OUT")
+		_ = database.SetSessionStatus(sessionID, "LOGGED_OUT", "logged_out", nil)
 		cs.notifyDown("LOGGED_OUT", "logged_out", false)
 		Manager.RemoveSession(sessionID)
 
@@ -368,9 +384,11 @@ func handleEvent(cs *ClientSession, evt interface{}) {
 		if cs.isClosed() {
 			return
 		}
-		_ = database.UpdateSessionStatus(sessionID, "DISCONNECTED")
 		if client.Store.ID != nil {
+			_ = database.MarkDisconnected(sessionID, "connection_lost")
 			cs.connectionLost()
+		} else {
+			_ = database.MarkDisconnected(sessionID, "")
 		}
 
 	// whatsmeow does not reconnect by itself after any of the following.

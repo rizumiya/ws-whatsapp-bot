@@ -27,7 +27,7 @@ DB_PASSWORD=
 DB_NAME=
 ```
 
-Pengaturan opsional, misalnya `DEVICE_NAME` dan `SEND_DELAY_MIN`, ada di `.env.example`. `PORT`, `DB_HOST`, dan `DB_PORT` sudah diatur di `compose.yml`.
+Pengaturan opsional, misalnya `DEVICE_NAME`, `PROVISIONER_KEYS`, dan `SEND_DELAY_MIN`, ada di `.env.example`. `PORT`, `DB_HOST`, dan `DB_PORT` sudah diatur di `compose.yml`.
 
 Lalu jalankan:
 

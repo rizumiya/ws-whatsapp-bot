@@ -12,8 +12,8 @@ func SetupRoutes(app *fiber.App) {
 
 	// Session Endpoints
 	sessions := api.Group("/sessions")
-	sessions.Get("/", middlewares.MasterAuth(), handlers.GetSessions)
-	sessions.Post("/", middlewares.MasterAuth(), handlers.CreateSession)
+	sessions.Get("/", middlewares.ProvisionerAuth(), handlers.GetSessions)
+	sessions.Post("/", middlewares.ProvisionerAuth(), handlers.CreateSession)
 
 	sessionID := sessions.Group("/:sessionId", middlewares.SessionAuth())
 	sessionID.Get("/status", handlers.GetSessionStatus)
@@ -21,8 +21,8 @@ func SetupRoutes(app *fiber.App) {
 	sessionID.Post("/pairing-code", handlers.GetPairingCode)
 	sessionID.Post("/restart", handlers.RestartSession)
 	sessionID.Delete("/logout", handlers.LogoutSession)
-	sessionID.Post("/regenerate-key", middlewares.MasterAuth(), handlers.RegenerateAPIKey)
-	sessionID.Patch("/webhook", middlewares.MasterAuth(), handlers.UpdateWebhook)
+	sessionID.Post("/regenerate-key", middlewares.ProvisionerAuth(), handlers.RegenerateAPIKey)
+	sessionID.Patch("/webhook", middlewares.ProvisionerAuth(), handlers.UpdateWebhook)
 
 	// Messaging Endpoints
 	sessionID.Post("/messages/text", handlers.SendText)

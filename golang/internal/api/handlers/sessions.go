@@ -12,7 +12,9 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	qrcode "github.com/skip2/go-qrcode"
@@ -31,12 +33,21 @@ func GenerateAPIKey() string {
 	return hex.EncodeToString(bytes)
 }
 
+// initSession is replaced in tests, which must not connect to WhatsApp.
+var initSession = whatsapp.InitSession
+
 func GetSessions(c *fiber.Ctx) error {
 	sessions, err := database.GetAllSessions()
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{
 			"success": false,
 			"error":   fiber.Map{"message": "Failed to retrieve sessions"},
+		})
+	}
+	if prefix := middlewares.SessionPrefix(c); prefix != "" {
+		sessions = slices.DeleteFunc(sessions, func(s map[string]interface{}) bool {
+			id, _ := s["id"].(string)
+			return !strings.HasPrefix(id, prefix)
 		})
 	}
 	for i := range sessions {
@@ -56,6 +67,35 @@ func GetSessions(c *fiber.Ctx) error {
 type CreateSessionReq struct {
 	SessionID  string `json:"sessionId"`
 	WebhookURL string `json:"webhookUrl"`
+
+	Events json.RawMessage `json:"events"` // see parseEvents
+}
+
+// parseEvents reads the optional list of webhook events. A missing field or null means all
+// events, which is stored as "".
+func parseEvents(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	var events []string
+	if err := json.Unmarshal(raw, &events); err != nil || len(events) == 0 {
+		return "", errors.New("events must be a non-empty list, or null for all events")
+	}
+	for _, e := range events {
+		if !slices.Contains(whatsapp.WebhookEvents, e) {
+			return "", fmt.Errorf("unknown event %q, use %s", e, strings.Join(whatsapp.WebhookEvents, ", "))
+		}
+	}
+	slices.Sort(events)
+	return strings.Join(slices.Compact(events), ","), nil
+}
+
+// eventList is the response form of stored events; nil means all.
+func eventList(events string) []string {
+	if events == "" {
+		return nil
+	}
+	return strings.Split(events, ",")
 }
 
 func CreateSession(c *fiber.Ctx) error {
@@ -74,8 +114,18 @@ func CreateSession(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "webhookUrl must be a valid http or https URL"}})
 	}
 
+	events, err := parseEvents(req.Events)
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": err.Error()}})
+	}
+
+	// Refused before looking the session up, so that this does not reveal whether it exists.
+	if prefix := middlewares.SessionPrefix(c); !strings.HasPrefix(req.SessionID, prefix) {
+		return c.Status(403).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "FORBIDDEN", "message": "This key can only manage sessions that start with " + prefix}})
+	}
+
 	// Check if exists
-	_, _, _, _, err := database.GetSessionData(req.SessionID)
+	_, _, _, _, err = database.GetSessionData(req.SessionID)
 	if err == nil {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "ALREADY_EXISTS", "message": "Session already exists"}})
 	}
@@ -90,7 +140,10 @@ func CreateSession(c *fiber.Ctx) error {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to save session"}})
 	}
 
-	_, err = whatsapp.InitSession(req.SessionID)
+	err = database.SetWebhookEvents(req.SessionID, events)
+	if err == nil {
+		_, err = initSession(req.SessionID)
+	}
 	if err != nil {
 		// The key was never shown, so remove the session to let the caller try again.
 		log.Printf("Failed to create session %s: %v", req.SessionID, err)
@@ -139,6 +192,7 @@ func validWebhookURL(raw string) bool {
 type UpdateWebhookReq struct {
 	// Raw so that a missing field (error) differs from null (clear the webhook).
 	WebhookURL json.RawMessage `json:"webhookUrl"`
+	Events     json.RawMessage `json:"events"` // missing: unchanged, null: all events
 }
 
 // UpdateWebhook changes the webhook URL of a session (master key only, because the
@@ -158,6 +212,16 @@ func UpdateWebhook(c *fiber.Ctx) error {
 	webhookURL = strings.TrimSpace(webhookURL)
 	if webhookURL != "" && !validWebhookURL(webhookURL) {
 		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": "webhookUrl must be a valid http or https URL"}})
+	}
+
+	events, err := parseEvents(req.Events)
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "VALIDATION_ERROR", "message": err.Error()}})
+	}
+	if len(req.Events) > 0 {
+		if err := database.SetWebhookEvents(sessionID, events); err != nil {
+			return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to update webhook"}})
+		}
 	}
 
 	ok, err := database.UpdateSessionWebhook(sessionID, webhookURL)
@@ -185,6 +249,11 @@ func GetSessionStatus(c *fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{"success": false, "error": fiber.Map{"code": "NOT_FOUND", "message": "Session not found"}})
 	}
 
+	detail, err := database.GetSessionDetail(sessionID)
+	if err != nil {
+		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to read session"}})
+	}
+
 	phoneNumber := ""
 	if session, ok := whatsapp.Manager.GetSession(sessionID); ok && session.Client.Store.ID != nil {
 		phoneNumber = session.Client.Store.ID.User
@@ -202,8 +271,28 @@ func GetSessionStatus(c *fiber.Ctx) error {
 			"status":       status,
 			"webhook_url":  webhookUrl,
 			"runtime":      whatsapp.Manager.RuntimeState(sessionID),
+
+			"reason":          nullable(detail.Reason),
+			"statusChangedAt": utc(detail.StatusChangedAt),
+			"retryAt":         utc(detail.RetryAt),
+			"events":          eventList(detail.WebhookEvents),
 		},
 	})
+}
+
+func nullable(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func utc(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
 }
 
 func GetQR(c *fiber.Ctx) error {
@@ -267,7 +356,7 @@ func GetPairingCode(c *fiber.Ctx) error {
 
 func RestartSession(c *fiber.Ctx) error {
 	sessionID := c.Params("sessionId")
-	_, err := whatsapp.InitSession(sessionID)
+	_, err := initSession(sessionID)
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"success": false, "error": fiber.Map{"message": "Failed to restart session"}})
 	}
